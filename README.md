@@ -548,11 +548,14 @@ are rejected by the MCP SDK before the tool runs: `isError: true` with a plain-t
 | `full` (default) | the complete JSON, identical to `structuredContent` | every host; required by clients that ignore `structuredContent` or negotiate an MCP protocol older than 2025-06-18 |
 | `meta` | the same object without the bulk text (`pages[].text` of `read_paper_pages`, `entries[].raw_text` of `get_paper_references`), plus `"text_in": "structuredContent"`; `content_mode` says which mode produced a result | hosts that forward **both** channels to the model, which would otherwise pay for the text twice |
 
-Measured while 0.3.0 was built: Claude Code 2.1.322 shows the model only `structuredContent` (no extra cost in `full`);
-Codex CLI 0.172.0 forwards the complete result, text and `structuredContent`, so a 5.2 KB page cost about 1.6k extra
-tokens in `full` and nothing extra in `meta`. `meta` is not applied (with a note on stderr) when the negotiated protocol
-is older than 2025-06-18. `render_paper_page` is unaffected (image plus metadata). Delivered text is not read text:
-nothing in this server can tell whether the model read, understood or verified a page.
+Measured on the 0.3.0 build (Windows, existing user-level registration, fresh sessions): Claude Code 2.1.322 gives
+the model only `structuredContent`, so the page text arrives once in both modes; Codex CLI 0.172.0 gives it both
+channels, so the page text arrives twice in `full` and once in `meta`. For one page of 3.7k characters the server
+delivered 9.4k characters in `full` and 5.7k in `meta`; the token counters of the clients did not follow that
+difference on the test machine, so the saving is stated in delivered characters, not in tokens. `meta` is not applied
+(with a note on stderr) when the negotiated protocol is older than 2025-06-18. `render_paper_page` is unaffected
+(image plus metadata). Delivered text is not read text: nothing in this server can tell whether the model read,
+understood or verified a page.
 
 ### Reading a paper: continuation, cursors, sections
 

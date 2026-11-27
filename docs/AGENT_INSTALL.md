@@ -40,6 +40,17 @@ Dependency-free Node script (no build step needed for itself):
 
 It never edits MCP client configuration, never deletes caches, and makes no network requests.
 
+## Host evidence for 0.3.0 (fresh sessions against an existing registration, Windows)
+
+| Host | What was run | Result |
+|---|---|---|
+| Claude Code 2.1.322 | new headless session with the existing user-scope entry (`node dist/server.js` rebuilt first): `list_papers`, `read_paper_pages`, `search_papers`, `render_paper_page` | server `connected`; all four calls returned the 0.3.0 result object (the model receives `structuredContent`, page text once) |
+| Codex CLI 0.172.0 | new `codex exec --ephemeral` session with the existing `[mcp_servers.x-literature]` entry and the session-only approval override from the README; same four calls | all four completed with the 0.3.0 result object; text and `structuredContent` both reach the model (page text twice), once with `X_LIT_CONTENT_MODE=meta` set for that session only |
+
+No client configuration was changed for these runs. A host session that had already started the server before the
+rebuild keeps the old server process (and the old results) until the host is restarted or a new session starts;
+a session that starts after the rebuild uses the new build. No other host was run against 0.3.0.
+
 ## Host evidence (as of the 0.2.0 docs update)
 
 | Host | Interface used in the README | Evidence |

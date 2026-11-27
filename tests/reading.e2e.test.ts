@@ -507,7 +507,7 @@ interface SearchOut {
   scope: { library: Record<string, unknown>; index: Record<string, unknown>; searched: { papers: number; pages: number; chars: number; paper_ids_filter: boolean }; limit: number; total_hits: number };
 }
 
-describe("search gold set on real PDFs", () => {
+describe("search gold set on generated PDFs with planted terms", () => {
   const search = async (args: Record<string, unknown>): Promise<SearchOut> => {
     const record = await wire.call("search_papers", args);
     expectOk(record);

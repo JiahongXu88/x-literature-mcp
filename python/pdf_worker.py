@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
 """X Literature MCP PDF worker (deterministic PyMuPDF text / page rendering).
 
-Called by src/pdf.ts via child_process.execFile (no shell).
-Protocol: argv = <command> <pdf-path> [args...]; stdout carries exactly one JSON
-object (last line); all diagnostics go to stderr. stdout is forced to UTF-8.
+Called by src/library.ts via child_process (no shell). The worker never receives a
+file path: the PDF bytes arrive on stdin together with the SHA-256 they are supposed
+to have. The worker hashes what it received, refuses the job when the hash differs
+(source_changed) and opens the document from those same bytes — so an extraction or
+render is always derived from the content its cache entry is named after.
+
+Protocol: argv = <command> <sha256> [args...]; stdin = the PDF bytes; stdout carries
+exactly one JSON object (last line); all diagnostics go to stderr. stdout is forced
+to UTF-8.
 
 stdout isolation pattern adapted from PaperTeam backend/tools/parse_paper_pdf.py
 (MIT, commit 642103d80dbe7ea63fc7131d1b022b9de74e3ed2): MuPDF's C layer can write
@@ -11,22 +17,24 @@ warnings straight to fd 1, so fd 1 is redirected to fd 2 while parsing and the
 JSON is written through a duplicated original stdout handle.
 
 Commands:
-  extract <pdf>                 per-page blocks + text, headings candidates, metadata
-  render  <pdf> <page> <scale>  PNG of one page (1-based), base64
+  extract <sha256>                 per-page blocks + text, heading candidates, metadata
+  render  <sha256> <page> <scale>  PNG of one page (1-based), base64
 
 No OCR, no model, no network.
 """
 
 import base64
+import hashlib
 import json
 import os
 import re
 import statistics
 import sys
 
-WORKER_VERSION = "w3"
+WORKER_VERSION = "w4"
 MAX_PAGES = 2000
 MAX_RENDER_PIXELS = 2400  # longest edge cap for rendered pages
+SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 
 NUMBERED_HEADING = re.compile(
     r"^\s*(?:第[一二三四五六七八九十\d]{1,3}[章节]\s*|\d{1,2}(?:\s?\.\s?\d{1,2}){0,3}\.?\s+|[ivxIVX]{1,4}\.\s+)[^\s\d)）,，.。]"
@@ -57,10 +65,11 @@ def main() -> int:
         protocol_out.write("\n")
         protocol_out.flush()
 
+    usage = "usage: pdf_worker.py extract|render <sha256> [page scale]   (PDF bytes on stdin)"
     if len(sys.argv) < 3:
-        emit({"ok": False, "code": "usage", "error": "usage: pdf_worker.py extract|render <pdf> [page scale]"})
+        emit({"ok": False, "code": "usage", "error": usage})
         return 2
-    command, pdf_path = sys.argv[1], sys.argv[2]
+    command, expected_sha = sys.argv[1], sys.argv[2]
     try:
         import pymupdf  # noqa: PLC0415
     except ImportError:
@@ -75,8 +84,17 @@ def main() -> int:
     except Exception:  # noqa: BLE001
         pass
 
+    if not SHA256_HEX.fullmatch(expected_sha):
+        emit({"ok": False, "code": "usage", "error": usage})
+        return 2
+    data = sys.stdin.buffer.read()
+    actual_sha = hashlib.sha256(data).hexdigest()
+    if actual_sha != expected_sha:
+        emit({"ok": False, "code": "source_changed", "error": "the PDF bytes received do not match the expected SHA-256"})
+        return 4
+
     try:
-        doc = pymupdf.open(pdf_path)
+        doc = pymupdf.open(stream=data, filetype="pdf")
     except Exception as exc:  # noqa: BLE001
         emit({"ok": False, "code": "open_failed", "error": f"cannot open PDF: {exc}"})
         return 4
@@ -89,11 +107,11 @@ def main() -> int:
 
     try:
         if command == "extract":
-            emit(extract(doc, pymupdf))
+            emit({**extract(doc, pymupdf), "sha256": actual_sha})
         elif command == "render":
             page = int(sys.argv[3])
             scale = float(sys.argv[4]) if len(sys.argv) > 4 else 1.5
-            emit(render(doc, page, scale, pymupdf))
+            emit({**render(doc, page, scale, pymupdf), "sha256": actual_sha})
         else:
             emit({"ok": False, "code": "usage", "error": f"unknown command {command}"})
             return 2
@@ -101,6 +119,11 @@ def main() -> int:
     except Exception as exc:  # noqa: BLE001
         emit({"ok": False, "code": "extract_failed", "error": f"{type(exc).__name__}: {exc}"})
         return 5
+    finally:
+        try:
+            doc.close()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def extract(doc, pymupdf) -> dict:
@@ -190,6 +213,9 @@ def extract(doc, pymupdf) -> dict:
         "headings": headings,
         "pages": pages,
         "isEncryptedFlag": bool(doc.is_encrypted),
+        # True when the parser had to repair a damaged file (e.g. a truncated download):
+        # the text then may be incomplete although no error was raised
+        "repaired": bool(getattr(doc, "is_repaired", False)),
         "notes": notes,
     }
 

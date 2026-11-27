@@ -5,13 +5,22 @@ rendering, references, and keyword search via MCP. It gives any MCP client (Clau
 MCP-compatible host) deterministic access to a folder of PDF papers: list, page-level text, page images, reference
 lists, and keyword search with page numbers.
 
+Every result is **one JSON object** with a declared `outputSchema`, delivered both as `structuredContent` and as text,
+so an agent can read a paper page by page without guessing where the metadata ends and the text begins: reads continue
+from an exact, version-checked cursor, sections can be read by title, and searches say what they searched.
+
 It only preprocesses and serves source material. It does **not** call any LLM, summarize, judge novelty,
 write paper cards, build knowledge graphs, OCR scanned pages, do semantic search, or touch the network.
 Original PDFs are only read.
 
+`search_papers` therefore only searches **your folder**. Looking papers up in public catalogs (arXiv, Crossref,
+OpenAlex) is a separate, opt-in idea that is [designed but not built](docs/PUBLIC_DISCOVERY_DESIGN.md); until it
+exists, find papers elsewhere and add the PDFs to your folder.
+
 - Node.js ≥ 20 + TypeScript, MCP TypeScript SDK v2 (`@modelcontextprotocol/server` 2.4)
 - Python 3.9+ with PyMuPDF for text extraction and page rendering (no Docling, no model downloads)
-- Derived cache: one JSON per PDF content hash, stored **outside** the repo and outside the PDF folder
+- Derived cache: one JSON per PDF content hash, stored **outside** the repo and outside the PDF folder; safe to share
+  between several server processes
 
 Reference-list parsing is ported from [PaperTeam](https://github.com/JiahongXu88/PaperTeam) (MIT); see [docs/REUSE_NOTES.md](docs/REUSE_NOTES.md).
 The heuristics were developed and tested mainly on Chinese journal PDFs (GB/T 7714 and CJIG styles) and also handle
@@ -49,6 +58,7 @@ URL" field. There is no network endpoint, no account, no API key, and your paper
 - "在论文库里搜索 卡尔曼滤波，告诉我在哪几页" / "Search my papers for *Kalman filter* and give page numbers"
 - "提取《…》的参考文献列表" / "Extract the reference list of the paper about …"
 - "读第 3 到 5 页" / "Read pages 3–5 of that paper"
+- "读《…》的 Method 一节" / "Read the *Method* section of that paper"
 - "打开第 6 页的图片，看看表 2" / "Render page 6 so I can check Table 2"
 
 The server returns page text, page images, reference lists and search hits with page numbers; the summarizing and
@@ -159,7 +169,10 @@ node scripts/doctor.mjs --self-test
 
 It prints `RESULT: OK`, the seven tool names, and the absolute `server.js` and Python paths to use for
 registration (`--json` gives machine-readable output; exit code 0 = OK, 1 = a check failed). It finds `<REPO>/.venv`
-automatically; pass `--python <PYTHON>` to check another interpreter.
+automatically; pass `--python <PYTHON>` to check another interpreter. The self-test calls every tool once on the
+throw-away PDF (list → structure → read → search → references → render → refresh) and starts a second server to
+confirm that the cached page text is reused byte for byte; it also verifies the result contract (object
+`outputSchema` on every tool, text block identical to `structuredContent`).
 
 ### Step 4 — PDF folder and cache folder
 
@@ -241,6 +254,12 @@ codex mcp add x-literature `
   `[mcp_servers.x-literature]` table. Project scope: put the same table in `.codex/config.toml` of the project.
 - Verify: `codex mcp list` / `codex mcp get x-literature`. In the TUI, `/mcp` lists connected servers and tools.
 - Takes effect: in a new Codex session. Remove: `codex mcp remove x-literature`.
+- Codex forwards **both** result channels (text and `structuredContent`) to the model, so long page texts are sent
+  twice. Add `X_LIT_CONTENT_MODE=meta` to the server's `env` to keep page texts out of the text copy (see
+  [Content modes](#content-modes-text-vs-structuredcontent)); do not set it for other hosts.
+- Non-interactive runs (`codex exec`) do not use MCP tools until the server is approved. Without changing
+  `config.toml`, a one-off session can pass `-c 'mcp_servers.x-literature.default_tools_approval_mode="approve"'`
+  (ask the user before making that setting permanent).
 
 Equivalent `config.toml` entry (TOML literal strings `'…'` keep Windows backslashes as-is):
 
@@ -362,8 +381,9 @@ of re-serializing the file.
 2. The tool list contains exactly: `list_papers`, `get_paper_structure`, `read_paper_pages`, `render_paper_page`,
    `get_paper_references`, `search_papers`, `refresh_index`.
 3. Call one read-only tool — `list_papers` with `{"limit": 5}` — and show the user the number of papers and a few
-   file names. If the tools are not available in the current session (step 7), use the
-   `node scripts/doctor.mjs --pdf-root …` result from step 4 as the smoke test and say so.
+   file names. The result is one JSON object (take it from `structuredContent`, or parse the text); its `scope.library`
+   block says how many papers are indexed, partial or failed. If the tools are not available in the current session
+   (step 7), use the `node scripts/doctor.mjs --pdf-root …` result from step 4 as the smoke test and say so.
 
 ### Step 7 — Restart notes and report
 
@@ -377,7 +397,9 @@ whether a restart is needed, and the upgrade / removal commands below.
 ### Upgrade and uninstall
 
 - Upgrade: `git -C <REPO> pull --ff-only`, then in `<REPO>`: `npm ci`, `npm run build`, and restart the host.
-  The cache rebuilds itself when the extractor version changes.
+  The cache rebuilds itself when the extractor version changes (once after upgrading to 0.3.0). Coming from ≤ 0.2.0,
+  read [Migrating to 0.3.0](#migrating-to-030): `MOT_LIT_*` variables are no longer read and the text block of
+  `read_paper_pages` changed format.
 - Uninstall: remove the host entry (`claude mcp remove --scope user x-literature`, `codex mcp remove x-literature`,
   `gemini mcp remove --scope user x-literature`, or delete the `x-literature` entry from the JSON file), then — after
   the user confirms — delete `<REPO>` and `<CACHE>`. The PDF folder is never touched.
@@ -405,12 +427,16 @@ the default `python` / `python3`).
 | Variable | Required | Meaning |
 |---|---|---|
 | `X_LIT_PDF_ROOT` | yes | Absolute path of the PDF folder (scanned recursively; symlinks skipped) |
-| `X_LIT_CACHE_DIR` | no | Absolute path for the derived cache. Default: `<OS temp>/x-literature-mcp-cache`. Must not be inside the PDF folder. |
+| `X_LIT_CACHE_DIR` | no | Absolute path for the derived cache. Default: `<OS temp>/x-literature-mcp-cache`. Must not be inside the PDF folder. Several server processes (and several PDF folders) may share it. |
 | `X_LIT_PYTHON` | no | Python executable with PyMuPDF. Default `python` (Windows) / `python3` |
+| `X_LIT_CONTENT_MODE` | no | `full` (default) or `meta`: what the text block carries next to `structuredContent`. See [Content modes](#content-modes-text-vs-structuredcontent). |
+| `X_LIT_MAX_FILES` | no | Stop scanning after this many PDF files (default 5000). The scope block then reports `file_cap_reached`. |
+| `X_LIT_RECEIPTS` | no | `1` records what the tools delivered in a local ledger file; see [Optional local files](#optional-local-files-receipts-and-links). Default off. |
+| `X_LIT_RECEIPTS_DIR` | no | Folder of the ledger (default `<X_LIT_CACHE_DIR>/receipts`); only with `X_LIT_RECEIPTS`. |
+| `X_LIT_LINKS_FILE` | no | Absolute path of a JSON file in which the user declares main-paper / supplement links by `paper_id`. |
 
-Upgrading from `mot-literature-mcp` ≤ 0.1.1: the old variable names (prefix `MOT_LIT_` instead of `X_LIT_`) are
-still read as a fallback when the new name is unset, with a deprecation warning on stderr. The fallback will be
-removed in 0.3.0. Set an explicit cache folder if you want to keep reusing an existing cache.
+The pre-0.2.0 names (`MOT_LIT_PDF_ROOT`, `MOT_LIT_PYTHON`, `MOT_LIT_CACHE_DIR`) are **no longer read** (0.2.0
+deprecated them). A server started with only `MOT_LIT_PDF_ROOT` exits with code 2 and names the variable to rename.
 
 ## Register with Claude Code (manual)
 
@@ -471,41 +497,192 @@ The process speaks MCP on stdin/stdout; logs go to stderr only. Exit code 2 = ba
 
 ## Tools (final contract)
 
-All page numbers are 1-based PDF page indices. `paper_id` = `p` + first 16 hex chars of the file's SHA-256
-(byte-identical copies share one id; other paths are listed as `duplicate_paths`). Errors come back as
-`isError: true` with `{"error": code, "message": …}`.
+All page numbers are 1-based physical PDF page indices (every read result says so in `page_numbering`). `paper_id` =
+`p` + first 16 hex chars of the file's SHA-256 (byte-identical copies share one id; other paths are listed as
+`duplicate_paths`). The seven tool names and their inputs are compatible with 0.2.0: `read_paper_pages` and
+`search_papers` only gained optional parameters.
 
-| Tool | Input | Output |
+| Tool | Input | Output (one JSON object) |
 |---|---|---|
-| `list_papers` | `limit?` (1–200, default 50), `offset?`, `query?` (substring of file name / title) | `paper_id`, `file_name`, `path` (relative), `title_candidate {text, method, confidence}`, `page_count`, `sha256_prefix`, `parse_status` (`ok`/`partial`/`failed`), `references_found`, `pages_needing_visual_review`, `duplicate_paths`; `next_offset`. Indexes unparsed PDFs on first call. Never returns full text. |
-| `get_paper_structure` | `paper_id` | `page_count`, `bookmarks` (native PDF outline, `source: pdf_bookmark`), `sections` (font/numbering heuristics, `source: inferred_heading`, `confidence: low`), `references` location, per-page `chars`/`images`/`flags`, `reading_order_warning`, `notes` |
-| `read_paper_pages` | `paper_id`, `start_page`, `end_page?` (≤ 10 pages per call), `max_chars?` (500–60000, default 12000), `char_offset?` | First line: JSON header with per-page `chars_returned`/`page_chars`/`truncated`/`flags` and `next {start_page, char_offset}` (exact continuation point, `null` at end). Then `=== page N/M ===` blocks of text. |
-| `render_paper_page` | `paper_id`, `page`, `scale?` (0.5–3, default 1.5; longest edge ≤ 2400 px) | MCP `image` block (`image/png`) + JSON with size |
-| `get_paper_references` | `paper_id`, `offset?`, `limit?` (1–200, default 50) | `status` (`found`/`not_found`), `style` (`numeric`/`author-year`), `heading {page, text}`, `issues`, `excluded[] {page, reason, lines, numbers, preview}` (v0.1.1), `entries[] {index, number?, raw_text, page_start, page_end, fields {authors?, year?, title?, venue?, doi?, arxiv_id?}, issues, quality {year, attribution?}, candidates? {year}}` (`quality`/`candidates` since v0.1.1) |
-| `search_papers` | `query` (1–200 chars; space-separated terms are ANDed on one page), `paper_ids?`, `limit?` (1–100, default 20) | `hits[] {paper_id, file_name, page, match_count, snippet, reread {tool, paper_id, start_page}}`, `papers_unavailable` |
-| `refresh_index` | `force?` | `files_found`, `unique_papers`, `duplicate_files`, `parsed_now`, `reused_from_cache`, `partial`, `failed[] {paper_id, code}`, `elapsed_ms` |
+| `list_papers` | `limit?` (1–200, default 50), `offset?`, `query?` (substring of file name / title candidate) | `total`, `returned`, `next_offset`, `papers[] {paper_id, file_name, path, title_candidate, page_count, sha256_prefix, parse_status (ok/partial/failed/not_indexed), references_found, pages_needing_visual_review, duplicate_paths}`, `scope` (library size, index state, index generation; `index_errors?` when a PDF could not be parsed for environmental reasons). Indexes unparsed PDFs on first call. Never returns full text. |
+| `get_paper_structure` | `paper_id` | `page_count`, `parse_status`, `outline[] {index, title, level, page_start, page_end, page_end_basis, source, confidence}`, legacy `bookmarks` / `sections`, `references` location, per-page `chars`/`images`/`flags`, `pages_needing_visual_review`, `reading_order_warning`, `notes`, `source_version`, `pdf_repaired?`, `index_stale?`, optional `related`, `read_coverage` |
+| `read_paper_pages` | `paper_id`, and either `section?` or `cursor?` or `start_page?` / `end_page?` / `char_offset?`; `max_chars?` (500–60000, default 12000) | `pages[] {page, text, chars_returned, page_chars, from_offset, to_offset, truncated, flags, text_sha256_16, render_hint}`, `returned {pages, chars}`, `complete`, `truncated`, `next`, `next_note`, `source_version`, `page_count`, `page_numbering`, `section`, `notes?`, `index_stale?` |
+| `render_paper_page` | `paper_id`, `page`, `scale?` (0.5–3, default 1.5; longest edge ≤ 2400 px) | MCP `image` block (`image/png`) plus the JSON object in the text block and in `structuredContent`: `page`, `page_count`, `width`, `height`, `scale`, `source_sha256`, `page_flags`, `render_hint`, `pdf_repaired?` |
+| `get_paper_references` | `paper_id`, `offset?`, `limit?` (1–200, default 50) | `status` (`found`/`not_found`), `style`, `heading {page, text}`, `total`, `returned`, `truncated`, `next_offset`, `issues`, `excluded[] {page, reason, lines, numbers, preview}`, `entries[] {index, number?, raw_text, page_start, page_end, fields {authors?, year?, title?, venue?, doi?, arxiv_id?}, issues, quality, candidates?, ids?}`, `source_version` |
+| `search_papers` | `query` (1–200 chars, ≤ 10 terms), `mode?` (`page_and` default, `doc_and`, `phrase`, `or`), `expand?` (alternatives per term), `paper_ids?`, `limit?` (1–100, default 20) | `status` (`ok`/`no_hits`), `mode`, `hit_unit`, `hits[] {paper_id, file_name, page, match_count, char_offset, snippet, reread {tool, paper_id, start_page}, rank, terms[]}`, `total_hit_pages`, `returned`, `truncated`, `papers_searched`, `papers_unavailable`, `scope` (library, index, `searched`, `limit`), and on 0 hits `note` + `term_stats` |
+| `refresh_index` | `force?` (re-parse every paper), `rehash?` (re-read every file instead of trusting size/mtime) | `status` (`ok`/`partial`), `files_found`, `unique_papers`, `duplicate_files`, `parsed_now`, `reused_from_cache`, `partial`, `failed[] {paper_id, code}`, `elapsed_ms`, `cache {write_errors, last_error}`, `scope`. A failed scan is an error that names the index still in service (`retained_index`). |
 
 Example calls:
 
 ```json
 {"name": "list_papers", "arguments": {"limit": 20}}
+{"name": "get_paper_structure", "arguments": {"paper_id": "p0123456789abcdef"}}
 {"name": "read_paper_pages", "arguments": {"paper_id": "p0123456789abcdef", "start_page": 4, "end_page": 6, "max_chars": 15000}}
+{"name": "read_paper_pages", "arguments": {"paper_id": "p0123456789abcdef", "section": "Method"}}
+{"name": "read_paper_pages", "arguments": {"paper_id": "p0123456789abcdef", "cursor": {"start_page": 4, "char_offset": 15000, "version": "…", "end_page": 6}}}
 {"name": "render_paper_page", "arguments": {"paper_id": "p0123456789abcdef", "page": 5, "scale": 1.5}}
 {"name": "get_paper_references", "arguments": {"paper_id": "p0123456789abcdef"}}
 {"name": "search_papers", "arguments": {"query": "遮挡 外观特征"}}
+{"name": "search_papers", "arguments": {"query": "adverse weather", "mode": "doc_and"}}
 ```
+
+### Results: one JSON object on two channels
+
+Every successful result is ONE JSON object, delivered twice:
+
+- `structuredContent`: the object itself. Every tool declares an `outputSchema` (root `type: object`; open, so fields
+  can be added in minor versions).
+- `content[0].text`: the same object serialized as JSON. This is the copy the MCP specification recommends for hosts
+  that ignore `structuredContent`.
+
+There is never a header followed by prose: parsing the text block with a JSON parser yields the whole result, and
+`JSON.parse(text)` equals `structuredContent`. Errors are deliberately different: `isError: true`, one text block
+`{"error": code, "message": …, …details}`, and no `structuredContent`. (Arguments that violate a tool's input schema
+are rejected by the MCP SDK before the tool runs: `isError: true` with a plain-text message that starts with
+`Input validation error`.)
+
+#### Content modes: text vs. structuredContent
+
+| `X_LIT_CONTENT_MODE` | text block carries | For |
+|---|---|---|
+| `full` (default) | the complete JSON, identical to `structuredContent` | every host; required by clients that ignore `structuredContent` or negotiate an MCP protocol older than 2025-06-18 |
+| `meta` | the same object without the bulk text (`pages[].text` of `read_paper_pages`, `entries[].raw_text` of `get_paper_references`), plus `"text_in": "structuredContent"`; `content_mode` says which mode produced a result | hosts that forward **both** channels to the model, which would otherwise pay for the text twice |
+
+Measured while 0.3.0 was built: Claude Code 2.1.322 shows the model only `structuredContent` (no extra cost in `full`);
+Codex CLI 0.172.0 forwards the complete result, text and `structuredContent`, so a 5.2 KB page cost about 1.6k extra
+tokens in `full` and nothing extra in `meta`. `meta` is not applied (with a note on stderr) when the negotiated protocol
+is older than 2025-06-18. `render_paper_page` is unaffected (image plus metadata). Delivered text is not read text:
+nothing in this server can tell whether the model read, understood or verified a page.
+
+### Reading a paper: continuation, cursors, sections
+
+`read_paper_pages` returns pages as separate records, never a merged text. At most 10 pages per call; `max_chars`
+bounds only the sum of the returned page text. Both limits are handled separately and reported.
+
+- `complete: true` — the requested range was returned in full. `complete: false` (same as `truncated: true`) — the range
+  was cut by `max_chars` or by the page cap: follow `next` until it is `null`.
+- `next` — the exact continuation point `{start_page, char_offset, version}`, plus what is pending (`end_page`,
+  `stop_at_end`, `max_chars`, `section_index` when they apply), or `null` when nothing follows.
+  - *unfinished*: the requested range was cut and **must** be continued (`next_note`: "the requested range is not
+    finished"). A page cut in the middle continues inside that page; no text can be skipped.
+  - *walk on*: the requested range is complete and the read was not a bounded range; `next` only points at the next
+    page (`next_note`: "requested pages complete; next points to page N …"). Following it is optional.
+- `cursor` — pass `next` back as `cursor`. The server checks the version, resumes exactly at `start_page` +
+  `char_offset`, keeps the `max_chars` of that walk (unless a new one is passed) and, for a section read, keeps the
+  section bound. `cursor` cannot be combined with `start_page` / `end_page` / `char_offset`. The older form
+  (`start_page` + `char_offset` taken from `next`) still works and is not version-checked.
+- `source_version {sha256, extract_version, text_sha256_16}` — the PDF bytes, the extractor and the extracted text a
+  result belongs to. A cursor whose `version` differs from the current `text_sha256_16` is refused with
+  `source_version_changed` (the PDF or the extractor changed, so offsets are no longer valid): restart with `start_page`.
+- `pages[].text_sha256_16` — the first 16 hex chars of the SHA-256 of the complete page text. The re-joined pieces of a
+  page must hash to it; that is how a reader proves a page is complete.
+- A page without a text layer (scanned) is returned with an empty `text`, the flag `empty_text` and a `render_hint`;
+  it is never skipped silently.
+
+Section reads: `section` takes a title of `get_paper_structure.outline` — exact, a prefix of at least two characters,
+or a fragment of at least two characters (`"Introduction@7"` picks the start page when a title occurs twice). The
+result's `section` block says how the title was matched, where it starts, its end page and why that end page is only an
+upper bound (a section can end earlier on that page). A continuation repeats the block with `resumed: true`. Unknown
+titles give `section_not_found` with `candidates`; equally good matches give `ambiguous_section` with `candidates`.
+Nothing is guessed.
+
+The outline comes from native PDF bookmarks when there are at least two (`source: pdf_bookmark`, `confidence: high`),
+otherwise from headings inferred from fonts and numbering (`source: inferred_heading`, `confidence: low`). `page_end`
+is the page where the next heading starts, or the end of the document (`page_end_basis`).
+
+### Search: the local corpus, four modes
+
+`search_papers` searches the text layer of the **local, indexed PDFs only** — no network, no semantic search, no
+ranking model. Every result states what was searched: `scope.library` (size, how many papers are `ok` / `partial` /
+`failed` / `not_indexed`), `scope.index` (generation, stale), `scope.searched` (papers, pages, characters), the `mode`,
+the `limit`, and `truncated`; `papers_unavailable` lists PDFs that could not be searched.
+
+| `mode` | a hit is | use it for |
+|---|---|---|
+| `page_and` (default; the only mode before 0.3.0) | a page that contains every term | the same result set as 0.2.x |
+| `doc_and` | a paper that contains every term, on any pages | terms that belong together but never share a page (e.g. a method named on page 2 and a dataset named on page 6) |
+| `phrase` | a page that contains the whole query as one contiguous string | exact expressions |
+| `or` | a page that contains any term | recall; pages with more distinct terms rank first |
+
+Matching runs on a normalized copy of the text (NFKC, lower-case, no whitespace, hyphens, zero-width or control
+characters, curly quotes as straight quotes); snippets and `char_offset` are always taken from the original page text,
+so `multi-\nobject` matches `multi object` and nothing is rewritten in the results. The default behaviour is unchanged
+apart from two corrections: a line-break hyphen no longer hides a match, and a query with more than ten terms is an
+error (`invalid_query`) instead of a silent truncation.
+
+Each hit carries its evidence: `rank` and `terms[] {term, normalized, matched_as, count, page, char_offset, snippet}`
+(plus `pages` / `pages_total` in `doc_and`), and `reread {tool, paper_id, start_page}` to open the page. The ranking is
+explainable: hits of the terms as typed before hits found only through `expand`; then (`doc_and`) title match and total
+matches, (page modes) number of distinct terms and matches; then library order and page.
+
+`expand` (optional) takes caller-supplied alternatives per term, e.g. `{"occlusion": ["遮挡"]}`. Alternatives are never
+added automatically, are listed in `expanded_terms`, and a hit that matched only through an alternative has
+`rank.exact: false`. An `expand` that cannot take effect (term not in the query, or `phrase` mode) is an error.
+
+0 hits: `status: "no_hits"`, a `note`, and `term_stats` (how many pages and papers contain each term). It means *not
+present in the local indexed text under this mode* — never that the literature lacks the topic.
+
+### Optional local files: receipts and links
+
+- **Receipts** (`X_LIT_RECEIPTS=1`, off by default). One JSON line per `read_paper_pages` / `render_paper_page` call in
+  `<X_LIT_RECEIPTS_DIR>/receipts.jsonl`: paper id, source hash prefix, which pages and character ranges were returned,
+  which pages were rendered. No page text, snippets, queries or file paths. `get_paper_structure.read_coverage`
+  summarizes it: which pages with text were delivered in full, in part or not at all, and a `ratio`. It measures what
+  the tools delivered; it is not a reading log and says nothing about understanding or verification.
+- **Links** (`X_LIT_LINKS_FILE`). The server never pairs a paper with its supplement by file name, title or text. A
+  link exists only because the user wrote it down:
+
+  ```json
+  { "version": 1, "links": [ { "main": "p0123456789abcdef", "supplement": "pfedcba9876543210", "note": "appendix" } ] }
+  ```
+
+  with `paper_id`s from `list_papers`. `get_paper_structure.related` then lists the other end of each link that is in the
+  index (`relation: supplement` or `main_paper`, `declared_by: "user_links_file"`); malformed entries are reported in
+  `related.warnings`. The file is read on every call and never written by the server.
+
+There is no review registry, no annotation store and no "read" flag: apart from the cache and (when enabled) the
+receipt ledger, the server writes nothing, and it never modifies a PDF.
+
+### Migrating to 0.3.0
+
+- Same seven tools, same `paper_id`, version 0.3.0. New parameters and output fields are additive.
+- **`read_paper_pages` text block changed format.** ≤ 0.2.0 returned a JSON header line followed by `=== page N/M ===`
+  text blocks; 0.3.0 returns one JSON object whose `pages[].text` hold the page texts. A client that parsed the header
+  line or split on `=== page` must switch to `pages[]` (or to `structuredContent`). The header's fields still exist:
+  `chars_returned`, `page_chars`, `truncated` per page, `next {start_page, char_offset}` at the top level.
+- `search_papers`: the default mode is still `page_and`; hits gained `rank` and `terms[]`; more than ten terms is an
+  error; line-break hyphens no longer hide a match (slightly higher recall than 0.2.x).
+- `MOT_LIT_*` environment variables are no longer read.
+- Cache: the extractor version is now `x1-w4-r5.pt-v4n3`; entries of older versions are ignored and the library is
+  parsed once more. The server does not delete old files (`<sha>.x1-w3-….json`, `manifest.json`, leftover `*.tmp`);
+  they can be removed by hand while no server is running. The per-folder hash memo moved to
+  `<CACHE>/manifests/<key>.json` (one per PDF folder, so folders that share a cache do not overwrite each other).
+- Several server processes may now share one cache folder, and a server that starts while another one is indexing
+  reuses what the other has already written.
+- No configuration change is needed for an existing installation: pull, `npm ci`, `npm run build`, restart the host.
 
 ### How to read results honestly
 
-- Text comes from the PDF text layer in PyMuPDF block order. On two-column pages (`two_column_layout` flag) order can
-  differ from the visual layout; formulas and tables are often garbled. Check them with `render_paper_page`.
+- Text comes from the PDF text layer in PyMuPDF block order. On two-column pages (`two_column_layout` flag) the order
+  can differ from the visual layout; formulas and tables are often garbled. Each page carries a `render_hint` with its
+  reasons (`empty_text`, `low_text`, `garbled_text`, `formula_symbols`, `table_like`, `two_column_layout`) and what to
+  do; check such pages with `render_paper_page`. A page without a hint can still be wrong.
 - Page flags: `empty_text`, `low_text` (little text on a page with images — possible scan), `garbled_text`
-  (> 5 % replacement/private-use glyphs). These pages are listed in `pages_needing_visual_review`; there is no OCR.
-- `sections` are guesses from font and numbering; `bookmarks` are the only native structure.
-- Reference `fields` are rule-based candidates (GB/T 7714, CJIG author-year, IEEE, APA). They are not verified, and
-  a citation alone says nothing about inheritance or experimental comparison. `issues` reports numbering gaps,
-  duplicates (bilingual pairs, or another article sharing a journal page), dropped table fragments, and very long/short entries.
-- `raw_text`, `page_start`/`page_end` and the page images are the source of truth; everything parsed from them is a candidate.
+  (> 5 % replacement/private-use glyphs), `two_column_layout`. The first three are listed in
+  `pages_needing_visual_review`; there is no OCR.
+- `parse_status: partial` with a note when pages have no or little text, the text is garbled, or the PDF file was
+  damaged and repaired by the parser (`pdf_repaired: true`): a truncated download can open without an error and
+  silently miss content.
+- `index_stale: true` on a result: the last rescan failed (the folder was not accessible) and the answer comes from the
+  previous index.
+- `sections` are guesses from font and numbering; `outline` says for each entry whether it is a bookmark or a guess.
+- Reference `fields` are rule-based candidates (GB/T 7714, CJIG author-year, IEEE, APA). They are not verified, and a
+  citation alone says nothing about inheritance or experimental comparison. `ids` holds a normalized DOI or arXiv id
+  only when the printed entry contains one; an identifier that a line break or a text-layer gap may have cut is not
+  reported at all. `issues` reports numbering gaps, duplicates (bilingual pairs, or another article sharing a journal
+  page), dropped table fragments, and very long/short entries.
+- `raw_text`, `page_start`/`page_end`, the page texts and the page images are the source of truth; everything parsed
+  from them is a candidate.
 
 ### Reference quality fields and issue codes (v0.1.1)
 
@@ -523,15 +700,28 @@ Example calls:
 
 Not fixed by rules (check pages yourself): entries absorbing tables, figure captions, author bios or English abstracts;
 formula/table text-layer damage; lost words from font mapping.
-- Search is substring matching after NFKC + lower-casing + removing whitespace (so `卡尔\n曼滤波` matches `卡尔曼滤波`);
-  it is not semantic search.
 
 ## Cache and safety
 
-- Cache entry: `<X_LIT_CACHE_DIR>/papers/<sha256>.<extractor-version>.json`, plus `manifest.json` (path, size, mtime, hash).
-  A changed file gets a new hash, so its old cache entry and `paper_id` stop being used; `refresh_index` re-parses only new/changed files.
-- No tool accepts a path. Files are resolved from the scan result and re-checked (realpath inside the root, size/mtime unchanged) before each read.
-- One unreadable/encrypted PDF is recorded as `failed` and does not stop the others.
+- Cache entry: `<X_LIT_CACHE_DIR>/papers/<sha256>.<extractor-version>.json`. It is derived from the PDF bytes only, so
+  it is written once and never rewritten with different content. Each entry stores the SHA-256 of every page text and
+  is checked when it is loaded; a damaged entry is parsed again from the PDF.
+- The hash memo `<X_LIT_CACHE_DIR>/manifests/<key>.json` (path, size, mtime, hash; one per PDF folder) only saves
+  time. A changed file gets a new hash, so its old cache entry and `paper_id` stop being used; `refresh_index`
+  re-parses only new/changed files.
+- Several server processes may share one cache folder, and several PDF folders may share one too. Publishing is a
+  write to a uniquely named temporary file in the same directory followed by a rename; a rename that Windows refuses
+  because another process holds the file is retried. A process that dies can leave at most a temporary file; the next
+  server start removes such files once they are an hour old. A cache that cannot be written only costs speed: results
+  are still complete, `refresh_index` reports `cache.write_errors`, and stderr says so.
+- Every tool call works on one immutable snapshot of the folder. A rescan publishes a new snapshot and never modifies
+  one in use, so no result is half-indexed. If the folder cannot be scanned, the previous snapshot stays in service,
+  `refresh_index` fails with `retained_index`, and every other result says `index_stale: true`.
+- No tool accepts a path. A paper is addressed by `paper_id`; the file is resolved from the snapshot, checked to lie
+  inside the PDF folder, and its bytes are verified against the indexed SHA-256 before they are parsed or rendered.
+- One unreadable/encrypted PDF is recorded as `failed` and does not stop the others. Environmental problems (Python
+  missing, a worker timeout) are not cached and are retried on the next call.
+- stdout carries MCP messages only; diagnostics go to stderr.
 - Do not commit papers, renders or caches; `.gitignore` excludes `*.pdf`, `*.png`, cache folders.
 
 ## Development
@@ -539,9 +729,18 @@ formula/table text-layer damage; lost words from font mapping.
 ```bash
 npm ci
 npm run typecheck
-npm test            # builds, then: unit tests + real stdio MCP e2e on synthetic PDFs generated at test time
-npm run doctor -- --self-test   # install check (scripts/doctor.mjs)
+npm test                          # builds, then the whole suite on synthetic PDFs generated at test time
+npm run doctor -- --self-test     # install check (scripts/doctor.mjs)
 ```
+
+The suite (about one minute on a desktop PC) covers unit tests of the search normalization, ranking, outline,
+identifier and cache primitives; the MCP contract over a raw stdio client and over the SDK client; close reading (long
+pages, special characters, two-column and scanned pages, damaged and abnormal PDFs, section reads, cursor binding);
+search gold sets on generated PDFs with known hits; and concurrency (32 concurrent calls × 3 rounds, three server processes on one cold
+cache, a process killed mid-run, corrupted cache files, an unwritable cache, a failed rescan). Continuous integration
+([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs the four commands above on Linux and Windows with Node 22
+and one pinned PyMuPDF version; it uses synthetic PDFs only and makes no network requests beyond installing
+dependencies.
 
 ## Troubleshooting
 
@@ -550,27 +749,68 @@ npm run doctor -- --self-test   # install check (scripts/doctor.mjs)
 | `worker_unavailable` / `PyMuPDF not installed` | Install PyMuPDF into the venv (checklist step 3) and set `X_LIT_PYTHON` to `<REPO>/.venv/bin/python` (Windows `<REPO>\.venv\Scripts\python.exe`); `node scripts/doctor.mjs` shows which interpreter works |
 | Host shows the server as failed / `node` not found | GUI apps may not inherit your shell `PATH`; use the absolute Node.js path (`node_executable` from the doctor) as `command` |
 | Tools missing in the current chat after registering | Restart the client or start a new session; most hosts load MCP servers at session start |
+| Results still look like the old format (`=== page`) after upgrading | The host runs an old build: `npm run build` in the clone, then restart the host. `node scripts/doctor.mjs --self-test` checks the built server. |
+| Page texts arrive twice (host forwards text and `structuredContent`) | Set `X_LIT_CONTENT_MODE=meta` for that host (see [Content modes](#content-modes-text-vs-structuredcontent)) |
 | `pdf_root_missing` | `X_LIT_PDF_ROOT` must be an existing absolute folder |
-| Server exits with code 2 | Missing/relative `X_LIT_PDF_ROOT` or `X_LIT_CACHE_DIR` (see stderr) |
+| Server exits with code 2 | Missing or relative `X_LIT_PDF_ROOT` / `X_LIT_CACHE_DIR`, another invalid `X_LIT_*` value, or only `MOT_LIT_*` variables set (see stderr) |
+| `index_stale: true` on results, or `refresh_index` fails with `retained_index` | The PDF folder is not accessible (moved, drive unplugged). Restore it; until then the previous index is served |
+| `source_version_changed` | The PDF or the extractor changed since the cursor was issued; restart reading with `start_page` |
+| `invalid_cursor` | `char_offset` at or beyond the end of the page, or a cursor for a page that does not exist; restart with `start_page` |
+| `section_not_found` / `ambiguous_section` | Use a title from `candidates` or from `get_paper_structure.outline`; `"Title@7"` picks a start page |
 | `unknown_paper_id` | The file changed or was removed; call `list_papers` again |
-| `encrypted` / `open_failed` | Password-protected or damaged PDF; open it elsewhere |
+| `file_changed` / `source_changed` | A PDF was modified after the scan; call `refresh_index`, then `list_papers` |
+| `encrypted` / `open_failed` / `empty` | Password-protected, damaged or pageless PDF; open it elsewhere |
+| `parse_status: partial` with `pdf_repaired: true` | The PDF file is damaged and the text may be incomplete; check the pages with `render_paper_page` |
+| `cache.write_errors` greater than 0 | The cache folder is not writable; results are still complete, only new sessions are slower |
 | First `list_papers` slow | It parses all PDFs once (about 8 s for 53 two-column journal papers on a desktop PC); later calls use the cache |
 
 ## Changelog
 
-- **Unreleased** — documentation only: "Install with an AI Agent" section and agent installation checklist for
-  Claude Code, Codex CLI, Gemini CLI, Cursor and VS Code / Copilot; `scripts/doctor.mjs` install check
-  (`npm run doctor`). Tools, `paper_id` and cache keys are unchanged.
+- **0.3.0** — reliability and reading upgrade. Same seven tools, same `paper_id`; see
+  [Migrating to 0.3.0](#migrating-to-030).
+  - *Structured results.* Every tool declares an `outputSchema` and returns one JSON object, as `structuredContent`
+    and as text (before: a JSON header followed by `=== page ===` text blocks in `read_paper_pages`). Errors stay
+    `isError` text JSON. `X_LIT_CONTENT_MODE=meta` keeps bulk text out of the text copy for hosts that forward both
+    channels.
+  - *Provable continuation.* `read_paper_pages`: per page `from_offset`, `to_offset`, `chars_returned`, `truncated`,
+    `text_sha256_16`; `complete` / `truncated`; a `next` cursor bound to a `source_version` (`source_version_changed`
+    on mismatch) that carries the pending range and the budget; the page cap and `max_chars` are handled separately.
+  - *Sections.* `get_paper_structure.outline` (bookmarks, else inferred headings, with confidence) and
+    `read_paper_pages({section})` with `"Title@page"` pinning; `section_not_found` / `ambiguous_section` list
+    candidates.
+  - *Search.* Modes `doc_and`, `phrase`, `or` next to the unchanged default `page_and`; caller-supplied `expand`;
+    per-term evidence and an explainable `rank`; a `scope` block (library, index state, searched size, limit);
+    `term_stats` on 0 hits; matching ignores hyphens, zero-width and control characters; more than ten terms is an
+    error.
+  - *Reading hints.* A per-page `render_hint` (empty, low or garbled text, formulas, tables, two-column layout) with an
+    advice sentence; `pdf_repaired: true` and `parse_status: partial` for damaged files the parser had to repair;
+    normalized DOI / arXiv `ids` on reference entries, only when the entry prints one.
+  - *Concurrency and cache.* Immutable index snapshots; single-flight scans and indexing; write-once cache files with
+    unique temporary names, atomic rename and retry; entries verified through page hashes when loaded; several
+    processes can share one cache; one hash memo per PDF folder; stale temporary files swept; a failed rescan keeps the
+    previous index (`index_stale`) and `refresh_index` reports the failure; environmental failures are no longer cached
+    as permanent.
+  - *Optional.* `X_LIT_RECEIPTS` (local delivery ledger and `read_coverage`), `X_LIT_LINKS_FILE` (user-declared
+    main/supplement links), `X_LIT_MAX_FILES`, server `instructions`.
+  - *Removed.* The deprecated `MOT_LIT_*` variables. New extractor version `x1-w4-r5.pt-v4n3` (the cache is rebuilt
+    once).
+  - *Also included* (previously listed as unreleased): "Install with an AI Agent" section and agent installation
+    checklist for Claude Code, Codex CLI, Gemini CLI, Cursor and VS Code / Copilot; `scripts/doctor.mjs` install check
+    (`npm run doctor`), which now also verifies the result contract.
+  - *Design only.* [Public discovery](docs/PUBLIC_DISCOVERY_DESIGN.md) (separate opt-in tools for public metadata) is
+    written down and not implemented; the server still makes no network requests. Continuous integration
+    (Linux and Windows) was added.
 - **0.2.0** — renamed from `mot-literature-mcp` to **X Literature MCP** (`x-literature-mcp`); MCP server name
-  `mot-literature` → `x-literature`; environment variables `MOT_LIT_*` → `X_LIT_*` (old names still read as a deprecated
-  fallback, see Configuration); default cache folder `<OS temp>/x-literature-mcp-cache`. Tool names, inputs, outputs,
-  `paper_id` and cache keys are unchanged.
+  `mot-literature` → `x-literature`; environment variables `MOT_LIT_*` → `X_LIT_*` (the old names were read as a
+  deprecated fallback until 0.3.0); default cache folder `<OS temp>/x-literature-mcp-cache`. Tool names, inputs,
+  outputs, `paper_id` and cache keys were unchanged.
 - **0.1.1** — reference extraction `r5.pt-v4n3` (old caches are ignored and rebuilt automatically). Layout-aware
   handling of `下转/上接` continuation markers (another article's references no longer merged or chosen as the heading);
   detached `[n]` labels re-attached (fixes off-by-one numbering); publication year taken only from bibliographic
   positions, with `quality.year` / `candidates.year` and `YEAR_*` issue codes (page numbers, access dates and arXiv ids
   are no longer reported as years); CJIG entries without a terminator and `Surname RW.` initials split correctly;
-  numbering-restart and out-of-sequence flags. Tool names, inputs and existing output fields are unchanged; new fields are additive.
+  numbering-restart and out-of-sequence flags. Tool names, inputs and existing output fields were unchanged; new fields
+  were additive.
 - **0.1.0** — MVP: seven tools, PyMuPDF worker, SHA-256 cache.
 
 ## License

@@ -4,9 +4,13 @@
  * it never edits MCP client configuration, never deletes caches and never
  * uploads anything. It only
  *   - checks Node.js, the build output and a Python interpreter with PyMuPDF,
- *   - optionally starts the built server over stdio and calls read-only tools
+   - optionally starts the built server over stdio and calls its tools
  *     (`--self-test` on a throw-away PDF in a fresh temp folder that is removed
- *     afterwards; `--pdf-root` on your own folder, which builds the normal cache),
+ *     afterwards: list → structure → read → search → references → render → refresh in
+ *     one session, then a second session that must reuse the cache; `--pdf-root` on your
+ *     own folder, which builds the normal cache),
+ *   - verifies the result contract: every tool has an object outputSchema, and every
+ *     result is one JSON object, identical in the text block and in structuredContent,
  *   - prints the absolute paths to put into an MCP client configuration.
  *
  * Usage: node scripts/doctor.mjs [--self-test] [--pdf-root DIR] [--cache-dir DIR]
@@ -98,7 +102,11 @@ function countPdfs(dir, limit = 100_000) {
   return n;
 }
 
-/** Minimal MCP client over newline-delimited JSON-RPC (stdio transport). */
+/**
+ * Starts the built server once and runs read-only tool calls.
+ * Every call is checked against the result contract of 0.3.0: one JSON object, identical in the
+ * text block and in `structuredContent`, an object `outputSchema` on every tool.
+ */
 async function smoke({ pdfRoot, cacheDir, python, timeoutMs, calls }) {
   const env = { ...process.env, X_LIT_PDF_ROOT: pdfRoot, X_LIT_PYTHON: python };
   if (cacheDir) env.X_LIT_CACHE_DIR = cacheDir;
@@ -145,17 +153,32 @@ async function smoke({ pdfRoot, cacheDir, python, timeoutMs, calls }) {
     const init = await request("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "x-literature-doctor", version: "1" } });
     if (init.error) throw new Error(`initialize: ${init.error.message}`);
     result.server = init.result.serverInfo;
+    result.protocol_version = init.result.protocolVersion;
     child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
     const tools = await request("tools/list", {});
     if (tools.error) throw new Error(`tools/list: ${tools.error.message}`);
     result.tools = tools.result.tools.map((t) => t.name).sort();
     if (JSON.stringify(result.tools) !== JSON.stringify(EXPECTED_TOOLS)) throw new Error(`unexpected tool list: ${result.tools.join(", ")}`);
-    for (const [name, args, check] of calls) {
+    const withoutSchema = tools.result.tools.filter((t) => t.outputSchema?.type !== "object").map((t) => t.name);
+    if (withoutSchema.length > 0) throw new Error(`tools without an object outputSchema (server older than 0.3.0 or not rebuilt): ${withoutSchema.join(", ")}`);
+    result.output_schema = true;
+    for (const [name, argsOf, check] of calls) {
+      const args = typeof argsOf === "function" ? argsOf() : argsOf; // may depend on an id learned in an earlier call
       const res = await request("tools/call", { name, arguments: args }, timeoutMs);
       if (res.error) throw new Error(`${name}: ${res.error.message}`);
       const text = res.result.content.find((b) => b.type === "text")?.text ?? "";
       if (res.result.isError) throw new Error(`${name}: ${text.slice(0, 300)}`);
-      result.steps.push({ tool: name, ...check(text) });
+      let parsed;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        throw new Error(`${name}: the text block is not one JSON object (got ${JSON.stringify(text.slice(0, 60))})`);
+      }
+      const structured = res.result.structuredContent;
+      if (structured === undefined) throw new Error(`${name}: no structuredContent (needs MCP protocol 2025-06-18 or later)`);
+      if (JSON.stringify(parsed) !== JSON.stringify(structured)) throw new Error(`${name}: text block and structuredContent differ`);
+      result.structured_content = true;
+      result.steps.push({ tool: name, ...check(structured, res.result) });
     }
     result.ok = true;
   } catch (error) {
@@ -169,10 +192,92 @@ async function smoke({ pdfRoot, cacheDir, python, timeoutMs, calls }) {
   return result;
 }
 
-const listCheck = (text) => {
-  const json = JSON.parse(text.split("\n\n")[0]);
-  return { papers_returned: json.papers.length, sample: json.papers.slice(0, 3).map((p) => ({ paper_id: p.paper_id, file_name: p.file_name, parse_status: p.parse_status })) };
-};
+const listCheck = (json) => ({
+  papers_returned: json.papers.length,
+  library: json.scope?.library ?? null,
+  sample: json.papers.slice(0, 3).map((p) => ({ paper_id: p.paper_id, file_name: p.file_name, parse_status: p.parse_status })),
+});
+
+/** The read → structure → search → render round trip on the throw-away self-test PDF, in one server session. */
+function selfTestCalls() {
+  const state = {};
+  return [
+    [
+      "list_papers",
+      {},
+      (json) => {
+        const out = listCheck(json);
+        state.paperId = out.sample[0]?.paper_id;
+        state.textHash = null;
+        if (out.papers_returned !== 1 || out.sample[0].parse_status !== "ok") throw new Error(`list_papers: expected 1 parsed paper, got ${JSON.stringify(out)}`);
+        return out;
+      },
+    ],
+    [
+      "get_paper_structure",
+      () => ({ paper_id: state.paperId }),
+      (json) => {
+        if (json.page_count !== 1 || !Array.isArray(json.outline) || typeof json.source_version?.text_sha256_16 !== "string") throw new Error(`get_paper_structure: unexpected result ${JSON.stringify(json).slice(0, 200)}`);
+        return { page_count: json.page_count, outline_entries: json.outline.length, source_version: json.source_version };
+      },
+    ],
+    [
+      "read_paper_pages",
+      () => ({ paper_id: state.paperId, start_page: 1 }),
+      (json) => {
+        const text = json.pages?.[0]?.text ?? "";
+        if (!text.includes("self-test page")) throw new Error("read_paper_pages: marker text not found");
+        if (json.complete !== true || json.next !== null) throw new Error(`read_paper_pages: expected a complete single page, got ${JSON.stringify({ complete: json.complete, next: json.next })}`);
+        state.textHash = json.pages[0].text_sha256_16;
+        return { text_ok: true, chars: text.length, page_numbering: json.page_numbering, text_sha256_16: state.textHash };
+      },
+    ],
+    [
+      "search_papers",
+      { query: "self-test" },
+      (json) => {
+        const hit = json.hits?.[0];
+        if (json.status !== "ok" || !hit || hit.reread?.paper_id !== state.paperId) throw new Error(`search_papers: expected one hit in the self-test paper, got ${JSON.stringify(json).slice(0, 200)}`);
+        return { status: json.status, hits: json.total_hit_pages, first_hit_page: hit.page, mode: json.mode };
+      },
+    ],
+    [
+      "get_paper_references",
+      () => ({ paper_id: state.paperId }),
+      (json) => {
+        if (json.status !== "found" || json.total !== 1) throw new Error(`get_paper_references: expected 1 reference, got ${JSON.stringify(json).slice(0, 200)}`);
+        return { status: json.status, references: json.total };
+      },
+    ],
+    [
+      "render_paper_page",
+      () => ({ paper_id: state.paperId, page: 1, scale: 1 }),
+      (json, raw) => {
+        const image = raw.content.find((b) => b.type === "image");
+        if (!image || image.mimeType !== "image/png") throw new Error("render_paper_page: no PNG image block");
+        if (json.source_sha256?.length !== 64) throw new Error("render_paper_page: source_sha256 missing");
+        return { image: image.mimeType, width: json.width, height: json.height };
+      },
+    ],
+    [
+      "refresh_index",
+      {},
+      (json) => {
+        if (json.unique_papers !== 1 || json.cache?.write_errors !== 0) throw new Error(`refresh_index: ${JSON.stringify(json).slice(0, 200)}`);
+        return { status: json.status, unique_papers: json.unique_papers, parsed_now: json.parsed_now, cache: json.cache };
+      },
+    ],
+    [
+      "read_paper_pages",
+      () => ({ paper_id: state.paperId, start_page: 1 }),
+      (json) => {
+        // second session: the page text comes from the cache file and must be byte-identical
+        if (json.pages?.[0]?.text_sha256_16 !== state.textHash) throw new Error("read_paper_pages (second session): cached page text differs from the first session");
+        return { from_cache: true, text_sha256_16: state.textHash };
+      },
+    ],
+  ];
+}
 
 const SELF_TEST_PDF = "import sys, pymupdf\ndoc = pymupdf.open()\npage = doc.new_page()\npage.insert_text((72, 100), 'X Literature MCP self-test page', fontsize=14)\npage.insert_text((72, 130), 'References', fontsize=12)\npage.insert_text((72, 150), '[1] A. Author. A synthetic reference. Journal of Tests, 2024, 1(1): 1-2.', fontsize=9)\ndoc.save(sys.argv[1])";
 
@@ -223,36 +328,16 @@ async function main() {
         const pdfDir = join(work, "pdfs");
         mkdirSync(pdfDir);
         execFileSync(py.chosen.executable, ["-I", "-c", SELF_TEST_PDF, join(pdfDir, "self-test.pdf")], { windowsHide: true });
-        let paperId;
-        const r = await smoke({
-          pdfRoot: pdfDir,
-          cacheDir: join(work, "cache"),
-          python: py.chosen.executable,
-          timeoutMs: opts.timeout * 1000,
-          calls: [
-            ["list_papers", {}, (t) => {
-              const out = listCheck(t);
-              paperId = out.sample[0]?.paper_id;
-              if (out.papers_returned !== 1 || out.sample[0].parse_status !== "ok") throw new Error(`list_papers: expected 1 parsed paper, got ${JSON.stringify(out)}`);
-              return out;
-            }],
-          ],
-        });
+        const session = { pdfRoot: pdfDir, cacheDir: join(work, "cache"), python: py.chosen.executable, timeoutMs: opts.timeout * 1000 };
+        const calls = selfTestCalls();
+        // first session: everything from a cold cache; second session: the cache file is reused
+        const r = await smoke({ ...session, calls: calls.slice(0, 7) });
         if (r.ok) {
-          const r2 = await smoke({
-            pdfRoot: pdfDir,
-            cacheDir: join(work, "cache"),
-            python: py.chosen.executable,
-            timeoutMs: opts.timeout * 1000,
-            calls: [["read_paper_pages", { paper_id: paperId, start_page: 1 }, (t) => {
-              if (!t.includes("self-test page")) throw new Error("read_paper_pages: marker text not found");
-              return { text_ok: true };
-            }]],
-          });
+          const r2 = await smoke({ ...session, calls: calls.slice(7) });
           r.steps.push(...r2.steps);
           if (!r2.ok) Object.assign(r, { ok: false, error: r2.error, stderr_tail: r2.stderr_tail });
         }
-        if (r.ok) report.checks.self_test = { ok: true, server: r.server, tools: r.tools, steps: r.steps };
+        if (r.ok) report.checks.self_test = { ok: true, server: r.server, protocol_version: r.protocol_version, tools: r.tools, output_schema: r.output_schema, structured_content: r.structured_content, steps: r.steps };
         else fail("self_test", r);
       } finally {
         rmSync(work, { recursive: true, force: true });

@@ -48,15 +48,39 @@ describe("README agent install section", () => {
 });
 
 describe("scripts/doctor.mjs", () => {
-  it("self-test starts the server over stdio and calls read-only tools", () => {
+  it("self-test starts the server over stdio twice: every tool once from a cold cache, then a cached read", () => {
     const r = doctor(["--self-test", "--json"]);
     expect(r.status).toBe(0);
     const report = JSON.parse(r.stdout);
     expect(report.ok).toBe(true);
-    expect(report.checks.self_test.tools).toEqual(TOOLS);
-    expect(report.checks.self_test.steps.map((s: { tool: string }) => s.tool)).toEqual(["list_papers", "read_paper_pages"]);
+    const selfTest = report.checks.self_test;
+    expect(selfTest.tools).toEqual(TOOLS);
+    expect(selfTest.server.name).toBe("x-literature");
+    expect(selfTest.output_schema).toBe(true);
+    expect(selfTest.structured_content).toBe(true);
+    expect(selfTest.steps.map((s: { tool: string }) => s.tool)).toEqual([
+      "list_papers",
+      "get_paper_structure",
+      "read_paper_pages",
+      "search_papers",
+      "get_paper_references",
+      "render_paper_page",
+      "refresh_index",
+      "read_paper_pages",
+    ]);
+    expect(selfTest.steps[2]).toMatchObject({ text_ok: true, page_numbering: "1-based physical PDF page index" });
+    expect(selfTest.steps[3]).toMatchObject({ status: "ok", hits: 1 });
+    expect(selfTest.steps[5]).toMatchObject({ image: "image/png" });
+    expect(selfTest.steps[7]).toMatchObject({ from_cache: true, text_sha256_16: selfTest.steps[2].text_sha256_16 });
     expect(report.register.args).toEqual([join(ROOT, "dist", "server.js")]);
     expect(report.register.env.X_LIT_PYTHON).toBeTruthy();
+  });
+
+  it("reports a missing outputSchema (a server that was not rebuilt) instead of passing", () => {
+    // the check lives in the doctor's smoke step: a server without object output schemas must fail it
+    const source = readFileSync(join(ROOT, "scripts", "doctor.mjs"), "utf8");
+    expect(source).toContain("tools without an object outputSchema");
+    expect(source).toContain("text block and structuredContent differ");
   });
 
   it("rejects a relative PDF folder and bad arguments", () => {

@@ -29,7 +29,11 @@ Dependency-free Node script (no build step needed for itself):
 - checks Node.js ≥ 20, `dist/server.js`, and a Python ≥ 3.9 with PyMuPDF (order: `--python`, `X_LIT_PYTHON`,
   `<REPO>/.venv`, `python3`/`python` on `PATH`);
 - `--self-test`: writes a one-page synthetic PDF into a new temp folder, starts the built server over stdio, checks
-  the seven tool names, calls `list_papers` and `read_paper_pages`, and deletes that temp folder;
+  the seven tool names and that each declares an object `outputSchema`, calls every tool once (`list_papers` →
+  `get_paper_structure` → `read_paper_pages` → `search_papers` → `get_paper_references` → `render_paper_page` →
+  `refresh_index`), starts a second server to confirm that the cached page text is reused byte for byte, and deletes
+  that temp folder. Every result must be one JSON object that is identical in the text block and in
+  `structuredContent`; a server that was not rebuilt after an upgrade fails here;
 - `--pdf-root DIR [--cache-dir DIR]`: same stdio check against the user's folder, calling `list_papers {limit: 5}`
   (this indexes the folder and fills the normal cache; PDFs are only read);
 - prints the `command` / `args` / `env` values to register; `--json` for machine-readable output.

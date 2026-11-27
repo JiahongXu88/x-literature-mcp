@@ -20,12 +20,14 @@ describe("configFromEnv", () => {
     expect(configFromEnv({ X_LIT_PDF_ROOT: ROOT }).cacheDir).toBe(resolve(join(tmpdir(), "x-literature-mcp-cache")));
   });
 
-  it("accepts deprecated MOT_LIT_* only as a fallback", () => {
-    expect(configFromEnv({ MOT_LIT_PDF_ROOT: LEGACY_ROOT, MOT_LIT_PYTHON: "py-legacy" })).toMatchObject({
-      pdfRoot: LEGACY_ROOT,
-      python: "py-legacy",
-    });
-    expect(configFromEnv({ X_LIT_PDF_ROOT: ROOT, MOT_LIT_PDF_ROOT: LEGACY_ROOT }).pdfRoot).toBe(ROOT);
+  it("no longer accepts MOT_LIT_*: 0.2.0 deprecated them, 0.3.0 stops reading them and says why", () => {
+    expect(() => configFromEnv({ MOT_LIT_PDF_ROOT: LEGACY_ROOT, MOT_LIT_PYTHON: "py-legacy" })).toThrow(
+      /MOT_LIT_PDF_ROOT is no longer read \(removed in 0\.3\.0\): rename the variable to X_LIT_PDF_ROOT/,
+    );
+    // an unrelated leftover MOT_LIT_* variable does not block a correctly configured server
+    expect(configFromEnv({ X_LIT_PDF_ROOT: ROOT, MOT_LIT_CACHE_DIR: resolve(tmpdir(), "x-lit-config-legacy-cache") }).cacheDir).toBe(
+      resolve(join(tmpdir(), "x-literature-mcp-cache")),
+    );
   });
 
   it("names X_LIT_PDF_ROOT when the root is missing or relative", () => {

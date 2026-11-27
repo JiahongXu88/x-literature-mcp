@@ -1,6 +1,6 @@
 {
   "name": "x-literature-mcp",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "X Literature MCP — a local, read-only MCP server for academic PDF reading, page rendering, references, and keyword search. No LLM, no network.",
   "license": "MIT",
   "type": "module",

@@ -9,7 +9,8 @@
  * api.openalex.org only, and never written to the cache, the results, the logs or the provenance files.
  */
 
-import { isAbsolute, join, relative as relativePath, resolve, sep } from "node:path";
+import { realpathSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative as relativePath, resolve, sep } from "node:path";
 
 import { NETWORK_SOURCES, type NetworkSource } from "./types.js";
 
@@ -56,6 +57,32 @@ function loopbackBaseUrl(value: string): string | null {
 }
 
 const samePath = (a: string, b: string): boolean => (process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b);
+
+/**
+ * A path as the file system names it: junctions, symbolic links and short (8.3) names resolved for every part
+ * that exists, the rest kept as given. It throws for nothing. A download folder does not exist until the first
+ * download, so the nearest existing ancestor is resolved and the remainder appended.
+ *
+ * Two spellings of one folder must compare equal wherever folders are compared: the library lists files from
+ * the real path of X_LIT_PDF_ROOT, while the settings hold the path as configured. On a Windows machine whose
+ * temporary folder has a short name (a continuous-integration runner) the two differ, and a downloaded paper
+ * was reported as "not indexed" although it had just been saved into the library.
+ */
+export function canonicalPath(path: string): string {
+  let current = resolve(path);
+  const tail: string[] = [];
+  for (;;) {
+    try {
+      const real = realpathSync(current);
+      return tail.length === 0 ? real : join(real, ...tail);
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return resolve(path);
+      tail.unshift(basename(current));
+      current = parent;
+    }
+  }
+}
 
 export interface ParseOptions {
   /** the library cache folder (X_LIT_CACHE_DIR); the response cache goes into a subfolder of it */
@@ -128,13 +155,18 @@ export function parseDiscoveryConfig(env: NodeJS.ProcessEnv, options: ParseOptio
   const downloadRaw = read(env, "OA_DOWNLOAD_DIR");
   let downloadDir: string | null = null;
   if (downloadRaw !== "") {
+    // compared as the file system names the folders, so that another spelling of the PDF folder or of the cache
+    // folder (a junction, a symbolic link, a short name) is refused as well
+    const downloadReal = canonicalPath(downloadRaw);
+    const pdfRootReal = opts.pdfRoot !== undefined ? canonicalPath(opts.pdfRoot) : undefined;
+    const cacheReal = cacheDir !== null ? canonicalPath(cacheDir) : undefined;
     if (!isAbsolute(downloadRaw)) warnings.push("X_LIT_OA_DOWNLOAD_DIR must be an absolute path; downloading open-access PDFs is left off");
     else if (network.length === 0) warnings.push("X_LIT_OA_DOWNLOAD_DIR is ignored: it needs X_LIT_DISCOVERY (a provider to look the paper up)");
-    else if (opts.pdfRoot !== undefined && samePath(resolve(downloadRaw), resolve(opts.pdfRoot))) {
+    else if (pdfRootReal !== undefined && samePath(downloadReal, pdfRootReal)) {
       warnings.push("X_LIT_OA_DOWNLOAD_DIR must not be the PDF folder itself; use a subfolder of it, or a folder outside the library; downloading is left off");
-    } else if (cacheDir !== null && isInside(downloadRaw, cacheDir)) {
+    } else if (cacheReal !== undefined && isInside(downloadReal, cacheReal)) {
       warnings.push("X_LIT_OA_DOWNLOAD_DIR must not contain the cache folder; downloading open-access PDFs is left off");
-    } else if (cacheDir !== null && isInside(cacheDir, downloadRaw)) {
+    } else if (cacheReal !== undefined && isInside(cacheReal, downloadReal)) {
       warnings.push("X_LIT_OA_DOWNLOAD_DIR must not be inside the cache folder; downloading open-access PDFs is left off");
     } else downloadDir = resolve(downloadRaw);
   }

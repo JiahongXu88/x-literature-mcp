@@ -4,15 +4,15 @@
  * fake `fetch` with a fake clock. No test opens a network connection; every fixture is invented here.
  */
 
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, parse as parsePath, resolve } from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
 import { COUNT_LIMITATIONS, createDiscovery, type DiscoveryDeps } from "../src/discovery/aggregate.js";
 import { ResponseCache } from "../src/discovery/cache.js";
-import { parseDiscoveryConfig } from "../src/discovery/config.js";
+import { canonicalPath, parseDiscoveryConfig } from "../src/discovery/config.js";
 import { HttpGateway, MAX_AUTO_RETRY_WAIT_S, MAX_BODY_BYTES, MIN_INTERVAL_MS, cacheKey, retryAfterSeconds, type HttpEnv } from "../src/discovery/http.js";
 import { normalizeDoi, normalizeIssn, parseArxivRef, parseOpenAlexRef, parseRef, titleKey, yearOf } from "../src/discovery/ids.js";
 import { doiStem, mergeRecords, titleJoinable } from "../src/discovery/merge.js";
@@ -1212,13 +1212,16 @@ describe("discover / count / trace / resolve", () => {
 // ------------------------------------------------------------------ configuration
 
 describe("configuration", () => {
-  const parse = (env: Record<string, string>) => parseDiscoveryConfig(env, { libraryCacheDir: "C:/Users/u/cache", pdfRoot: "C:/Users/u/pdfs" });
+  // folders of a user "u" that does not exist on the machine running the tests, built with path.resolve from the
+  // root of the current drive: the same literals mean the same on Windows and on Linux (continuous integration)
+  const U = (...parts: string[]) => resolve(parsePath(process.cwd()).root, "Users", "u", ...parts);
+  const parse = (env: Record<string, string>) => parseDiscoveryConfig(env, { libraryCacheDir: U("cache"), pdfRoot: U("pdfs") });
 
   it("is off by default and never turns itself on", () => {
     const { config: cfg, warnings } = parse({});
     expect(cfg.network).toEqual([]);
     expect(cfg.downloadDir).toBeNull();
-    expect(cfg.cacheDir).toBe("C:\\Users\\u\\cache\\discovery");
+    expect(cfg.cacheDir).toBe(join(U("cache"), "discovery"));
     expect(cfg.baseUrls.openalex).toBe("https://api.openalex.org");
     expect(warnings).toEqual([]);
     for (const off of ["0", "off", "no", "false", ""]) expect(parse({ X_LIT_DISCOVERY: off }).config.network).toEqual([]);
@@ -1241,14 +1244,52 @@ describe("configuration", () => {
     expect(bad.warnings).toHaveLength(2);
   });
 
-  it("turns the download tool on only with an absolute folder, a provider, and not for the PDF folder itself", () => {
-    expect(parse({ X_LIT_DISCOVERY: "arxiv", X_LIT_OA_DOWNLOAD_DIR: "C:/Users/u/downloads" }).config.downloadDir).toBe("C:\\Users\\u\\downloads");
-    expect(parse({ X_LIT_OA_DOWNLOAD_DIR: "C:/Users/u/downloads" }).config.downloadDir).toBeNull();
+  it("turns the download tool on only with an absolute folder, a provider, and not for the PDF folder itself or the cache folder", () => {
+    expect(parse({ X_LIT_DISCOVERY: "arxiv", X_LIT_OA_DOWNLOAD_DIR: U("downloads") }).config.downloadDir).toBe(U("downloads"));
+    expect(parse({ X_LIT_OA_DOWNLOAD_DIR: U("downloads") }).config.downloadDir).toBeNull();
     expect(parse({ X_LIT_DISCOVERY: "arxiv", X_LIT_OA_DOWNLOAD_DIR: "downloads" }).config.downloadDir).toBeNull();
-    expect(parse({ X_LIT_DISCOVERY: "arxiv", X_LIT_OA_DOWNLOAD_DIR: "C:/Users/u/pdfs" }).config.downloadDir).toBeNull();
-    expect(parse({ X_LIT_DISCOVERY: "arxiv", X_LIT_OA_DOWNLOAD_DIR: "C:/Users/u/cache" }).config.downloadDir).toBeNull();
+    expect(parse({ X_LIT_DISCOVERY: "arxiv", X_LIT_OA_DOWNLOAD_DIR: U("pdfs") }).config.downloadDir).toBeNull();
+    // not around the response cache, not inside it
+    expect(parse({ X_LIT_DISCOVERY: "arxiv", X_LIT_OA_DOWNLOAD_DIR: U("cache") }).config.downloadDir).toBeNull();
+    expect(parse({ X_LIT_DISCOVERY: "arxiv", X_LIT_OA_DOWNLOAD_DIR: U("cache", "discovery") }).config.downloadDir).toBeNull();
+    expect(parse({ X_LIT_DISCOVERY: "arxiv", X_LIT_OA_DOWNLOAD_DIR: U("cache", "discovery", "oa") }).config.downloadDir).toBeNull();
+    expect(parse({ X_LIT_DISCOVERY: "arxiv", X_LIT_OA_DOWNLOAD_DIR: U("cache", "oa") }).config.downloadDir).toBe(U("cache", "oa"));
     // a subfolder of the library, or any other folder, is accepted
-    expect(parse({ X_LIT_DISCOVERY: "arxiv", X_LIT_OA_DOWNLOAD_DIR: "C:/Users/u/pdfs/_oa" }).config.downloadDir).toBe("C:\\Users\\u\\pdfs\\_oa");
+    expect(parse({ X_LIT_DISCOVERY: "arxiv", X_LIT_OA_DOWNLOAD_DIR: U("pdfs", "_oa") }).config.downloadDir).toBe(U("pdfs", "_oa"));
+  });
+
+  it("compares folders as the file system names them, so that another spelling of a folder is not a way around the rules", () => {
+    const work = mkdtempSync(join(tmpdir(), "x-lit-spelling-"));
+    try {
+      mkdirSync(join(work, "real", "pdfs"), { recursive: true });
+      // a path that does not exist yet: the part that exists is resolved, the rest is kept
+      expect(canonicalPath(join(work, "real", "not-yet", "deeper"))).toBe(join(realpathSync(work), "real", "not-yet", "deeper"));
+      expect(canonicalPath(join(work, "nowhere-at-all", "x"))).toBe(join(realpathSync(work), "nowhere-at-all", "x"));
+      let alias = "";
+      try {
+        // the same folder under another name: a junction on Windows, a symbolic link elsewhere (a short 8.3 name,
+        // which the Windows continuous-integration runner has for its temporary folder, is the same case)
+        symlinkSync(join(work, "real"), join(work, "alias"), process.platform === "win32" ? "junction" : "dir");
+        alias = join(work, "alias");
+      } catch {
+        alias = ""; // this machine does not allow the link: only the first two checks run
+      }
+      expect(canonicalPath(work)).toBe(realpathSync(work));
+      if (alias === "") return;
+      expect(canonicalPath(join(alias, "pdfs"))).toBe(join(realpathSync(work), "real", "pdfs"));
+
+      const withDownload = (download: string) => parseDiscoveryConfig({ X_LIT_DISCOVERY: "arxiv", X_LIT_OA_DOWNLOAD_DIR: download }, { libraryCacheDir: join(work, "real", "cache"), pdfRoot: join(alias, "pdfs") });
+      // the PDF folder itself, the folder around the cache and a folder inside the cache are refused through the alias as well
+      expect(withDownload(join(alias, "pdfs"))).toMatchObject({ config: { downloadDir: null }, warnings: [expect.stringContaining("must not be the PDF folder itself")] });
+      expect(withDownload(join(work, "real", "pdfs"))).toMatchObject({ config: { downloadDir: null }, warnings: [expect.stringContaining("must not be the PDF folder itself")] });
+      expect(withDownload(join(alias, "cache"))).toMatchObject({ config: { downloadDir: null }, warnings: [expect.stringContaining("must not contain the cache folder")] });
+      expect(withDownload(join(alias, "cache", "discovery", "oa"))).toMatchObject({ config: { downloadDir: null }, warnings: [expect.stringContaining("must not be inside the cache folder")] });
+      // a subfolder of the library is accepted, spelled either way
+      expect(withDownload(join(alias, "pdfs", "_oa")).config.downloadDir).toBe(join(alias, "pdfs", "_oa"));
+      expect(withDownload(join(work, "real", "pdfs", "_oa")).config.downloadDir).toBe(join(work, "real", "pdfs", "_oa"));
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
   });
 
   it("lets only loopback addresses replace the official endpoints", () => {

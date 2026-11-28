@@ -1073,7 +1073,7 @@ npm run doctor -- --self-test     # install check (scripts/doctor.mjs)
 npm run doctor -- --with-discovery --download-dir <an absolute folder>   # optional-feature check; sends no request
 ```
 
-The suite (311 tests in 19 files, about 110 seconds on a desktop PC) covers unit tests of the search normalization,
+The suite (313 tests in 19 files, about 110 seconds on a desktop PC) covers unit tests of the search normalization,
 ranking, outline, identifier and cache primitives; the MCP contract over a raw stdio client and over the SDK client;
 close reading (long pages, special characters, two-column and scanned pages, damaged and abnormal PDFs, section reads,
 cursor binding); search gold sets on generated PDFs with known hits; concurrency (32 concurrent calls × 3 rounds, three
@@ -1158,6 +1158,12 @@ discovery suites is answered by a fake on the loopback interface.
     single-work route was called with `select` (HTTP 400); any Crossref failure was treated as "not found"; OpenAlex
     sort orders were sent without the `sort=` parameter (HTTP 400); OpenAlex reference lists were requested without
     `referenced_works` (always 0). A regression suite pins the request shapes the live APIs accept.
+  - *Fixed after the first continuous-integration run of this release failed* (both platforms): with the download
+    folder inside the PDF folder, a downloaded paper was saved and verified but reported as not indexed when the PDF
+    folder or the download folder was spelled with a junction, a symbolic link or a short (8.3) name — the library
+    lists files from the real path of the folder, and the file was looked up under the path as configured (the
+    Windows runner keeps its temporary folder under a short name). The folder rules and the lookup now compare
+    folders as the file system names them, and two configuration tests written with Windows paths run everywhere.
   - *Docs:* this section, a Chinese README (`README.zh-CN.md`), and
     [upgrade and roll back](#upgrade-roll-back-uninstall) notes.
 - **0.3.0** — reliability and reading upgrade. Same seven tools, same `paper_id`; see

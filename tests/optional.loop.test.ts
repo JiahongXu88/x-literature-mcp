@@ -16,7 +16,7 @@ import { Client } from "@modelcontextprotocol/client";
 import { InMemoryTransport, McpServer } from "@modelcontextprotocol/server";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
 import type { LookupFunction } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -97,10 +97,19 @@ let downloadDir: string;
 let client: Client;
 let remote: Buffer;
 let local: Buffer;
-/** the metadata requests (full URLs) */
-const asked: string[] = [];
-/** the file transfers that were requested */
-const transfers: Array<{ url: string; headers: Record<string, string>; addresses: string[] }> = [];
+/** the metadata requests (full URLs) of the main scenario */
+let asked: string[] = [];
+/** the file transfers that were requested in the main scenario */
+let transfers: Transfer[] = [];
+
+type Transfer = { url: string; headers: Record<string, string>; addresses: string[] };
+interface Loop {
+  client: Client;
+  /** the metadata requests (full URLs) */
+  asked: string[];
+  /** the file transfers that were requested */
+  transfers: Transfer[];
+}
 
 /** the addresses a transport call was pinned to (what the socket may connect to) */
 function addressesOf(lookup: LookupFunction): Promise<string[]> {
@@ -109,8 +118,8 @@ function addressesOf(lookup: LookupFunction): Promise<string[]> {
   });
 }
 
-async function call(name: string, args: Record<string, unknown> = {}): Promise<Answer> {
-  const result = (await client.callTool({ name, arguments: args })) as { content: Block[]; structuredContent?: Record<string, unknown>; isError?: boolean };
+async function call(name: string, args: Record<string, unknown> = {}, who: Client = client): Promise<Answer> {
+  const result = (await who.callTool({ name, arguments: args })) as { content: Block[]; structuredContent?: Record<string, unknown>; isError?: boolean };
   const text = result.content.filter((block) => block.type === "text").map((block) => block.text ?? "").join("\n");
   const structured = result.structuredContent ?? (JSON.parse(text) as Record<string, unknown>);
   if (result.structuredContent !== undefined) expect(JSON.parse(text), `${name}: text channel`).toEqual(result.structuredContent);
@@ -118,20 +127,20 @@ async function call(name: string, args: Record<string, unknown> = {}): Promise<A
   return { isError: false, structured, blocks: result.content };
 }
 
-beforeAll(async () => {
-  work = mkdtempSync(join(tmpdir(), "x-lit-loop-"));
-  pdfRoot = join(work, "library");
-  downloadDir = join(pdfRoot, "_oa"); // inside the PDF folder: a downloaded paper becomes part of the library
-  local = makePdf(join(pdfRoot, "local paper.pdf"), "A paper that was in the library all along", LOCAL_SENTINEL, 2);
-  remote = makePdf(join(work, "remote", "synthetic.pdf"), "Synthetic paper", REMOTE_SENTINEL, 3);
-
-  const library = new Library(configFromEnv({ X_LIT_PDF_ROOT: pdfRoot, X_LIT_CACHE_DIR: join(work, "cache"), X_LIT_PYTHON: PYTHON }));
+/**
+ * One server over one PDF folder with the optional tools switched on. The network is replaced by fakes at the two
+ * places where it would leave the process: arXiv answers FEED to the metadata request, the declared PDF link
+ * delivers `remote`.
+ */
+async function boot(folder: string, downloadFolder: string, cacheFolder: string): Promise<Loop> {
+  const loop: Loop = { client: undefined as unknown as Client, asked: [], transfers: [] };
+  const library = new Library(configFromEnv({ X_LIT_PDF_ROOT: folder, X_LIT_CACHE_DIR: cacheFolder, X_LIT_PYTHON: PYTHON }));
   const server = new McpServer({ name: "x-literature", version: "test" });
   registerTools(server, library);
-  const plan = planOptionalTools({ X_LIT_DISCOVERY: "all", X_LIT_OA_DOWNLOAD_DIR: downloadDir }, library);
+  const plan = planOptionalTools({ X_LIT_DISCOVERY: "all", X_LIT_OA_DOWNLOAD_DIR: downloadFolder }, library);
   expect(plan.warnings).toEqual([]);
   const transport: Transport = async (url, headers, lookup) => {
-    transfers.push({ url, headers, addresses: await addressesOf(lookup) });
+    loop.transfers.push({ url, headers, addresses: await addressesOf(lookup) });
     // the "remote" file, delivered as a stream in two pieces
     const cut = Math.floor(remote.length / 2);
     const body = new ReadableStream<Uint8Array>({
@@ -152,7 +161,7 @@ beforeAll(async () => {
         sleep: async () => undefined,
         fetchImpl: (async (input: string | URL | Request) => {
           const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-          asked.push(url);
+          loop.asked.push(url);
           if (url.startsWith(plan.config.baseUrls.arxiv)) return new Response(FEED, { status: 200, headers: { "content-type": "application/atom+xml" } });
           return new Response("Resource not found.", { status: 404 });
         }) as typeof fetch,
@@ -163,14 +172,50 @@ beforeAll(async () => {
   );
   const [serverSide, clientSide] = InMemoryTransport.createLinkedPair();
   await server.connect(serverSide);
-  client = new Client({ name: "closed-loop", version: "0.0.0" });
-  await client.connect(clientSide);
+  loop.client = new Client({ name: "closed-loop", version: "0.0.0" });
+  await loop.client.connect(clientSide);
+  return loop;
+}
+
+beforeAll(async () => {
+  work = mkdtempSync(join(tmpdir(), "x-lit-loop-"));
+  pdfRoot = join(work, "library");
+  downloadDir = join(pdfRoot, "_oa"); // inside the PDF folder: a downloaded paper becomes part of the library
+  local = makePdf(join(pdfRoot, "local paper.pdf"), "A paper that was in the library all along", LOCAL_SENTINEL, 2);
+  remote = makePdf(join(work, "remote", "synthetic.pdf"), "Synthetic paper", REMOTE_SENTINEL, 3);
+  ({ client, asked, transfers } = await boot(pdfRoot, downloadDir, join(work, "cache")));
 }, 120_000);
 
 afterAll(async () => {
   await client?.close().catch(() => undefined);
   rmSync(work, { recursive: true, force: true });
+  // the link to the other library is removed as a link first, so that removing the folder cannot follow it
+  try {
+    if (aliasPdfRoot !== "") unlinkSync(join(aliasPdfRoot, ".."));
+  } catch {
+    // the link was never created on this machine
+  }
+  rmSync(aliasWork, { recursive: true, force: true });
 });
+
+// ------------------------------------------------------------------ the same folder, another name
+
+/**
+ * Found by continuous integration (the Windows runner keeps its temporary folder under a short 8.3 name): the
+ * library lists files from the REAL path of X_LIT_PDF_ROOT, and the saved file was looked up under the path as
+ * configured — two spellings of one folder — so the paper was saved but reported as not indexed. Here the other
+ * spelling is a junction (Windows) or a symbolic link (everywhere else); a machine that does not allow the link
+ * skips the test.
+ */
+const aliasWork = mkdtempSync(join(tmpdir(), "x-lit-alias-"));
+let aliasPdfRoot = "";
+try {
+  mkdirSync(join(aliasWork, "real", "library"), { recursive: true });
+  symlinkSync(join(aliasWork, "real"), join(aliasWork, "alias"), process.platform === "win32" ? "junction" : "dir");
+  aliasPdfRoot = join(aliasWork, "alias", "library");
+} catch {
+  aliasPdfRoot = "";
+}
 
 describe("the complete route of one open-access paper (download → check → index → read)", () => {
   let paperId: string;
@@ -312,4 +357,34 @@ describe("the complete route of one open-access paper (download → check → in
     const outbound = JSON.stringify({ asked, transfers });
     for (const private_ of [work, pdfRoot, "quokka", "narwhal", REMOTE_SENTINEL, LOCAL_SENTINEL, "Synthetic paper"]) expect(outbound).not.toContain(private_);
   });
+});
+
+describe("the PDF folder reached through another name (a junction, a symbolic link; a short name is the same case)", () => {
+  let loop: Loop | undefined;
+
+  beforeAll(async () => {
+    if (aliasPdfRoot !== "") loop = await boot(aliasPdfRoot, join(aliasPdfRoot, "_oa"), join(aliasWork, "cache"));
+  }, 120_000);
+  afterAll(async () => {
+    await loop?.client.close().catch(() => undefined);
+  });
+
+  it.skipIf(aliasPdfRoot === "")("indexes the downloaded paper at once, although the configured path is not the path the library lists files from", async () => {
+    expect(realpathSync(aliasPdfRoot)).not.toBe(aliasPdfRoot); // the two spellings really differ here
+    const out = (await call(DOWNLOAD_TOOL, { id: `arXiv:${ARXIV_ID}`, sources: ["arxiv"] }, loop!.client)).structured;
+    expect(out).toMatchObject({ status: "ok", full_text: { state: "indexed" }, library: { indexed: true, index_status: "ok", page_count: 3, rel_paths: [`_oa/${FILE_NAME}`] } });
+    const paperId = (out.library as Record<string, unknown>).paper_id as string;
+    expect(paperId).toBe(`p${sha256(remote).slice(0, 16)}`);
+    // the local tools read it under that id, and the library lists it once
+    const read = await call("read_paper_pages", { paper_id: paperId, start_page: 3, end_page: 3 }, loop!.client);
+    expect(read.structured).toMatchObject({ complete: true, next: null, pages: [expect.objectContaining({ page: 3, text: expect.stringContaining(REMOTE_SENTINEL) })] });
+    expect((await call("list_papers", { limit: 5 }, loop!.client)).structured).toMatchObject({ total: 1, returned: 1 });
+    // the file is where the other name points to, and nowhere else
+    expect(readdirSync(join(aliasWork, "real", "library", "_oa")).sort()).toEqual([FILE_NAME, `${FILE_NAME}.source.json`]);
+    expect(existsSync(join(aliasPdfRoot, "_oa", FILE_NAME))).toBe(true);
+    // the same paper again: nothing is taken from the network
+    const seen = loop!.transfers.length;
+    expect((await call(DOWNLOAD_TOOL, { id: ARXIV_ID, sources: ["arxiv"] }, loop!.client)).structured).toMatchObject({ status: "already_saved", full_text: { state: "indexed" } });
+    expect(loop!.transfers).toHaveLength(seen);
+  }, 120_000);
 });

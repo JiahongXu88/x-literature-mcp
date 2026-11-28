@@ -79,7 +79,10 @@ with the note the wider search is one more call away.
 **Where the code is.** `src/discovery/providers/{openalex,crossref,arxiv}.ts` turn answers into records;
 `src/discovery/http.ts` is the only code that requests metadata and `src/discovery/download.ts` the only code that
 downloads; `src/optional.ts` registers the tools. None of them reads the PDF folder; only `src/discovery/ingest.ts`
-touches the library, to index a downloaded file when the download folder is inside `X_LIT_PDF_ROOT`.
+touches the library, to index a downloaded file when the download folder is inside `X_LIT_PDF_ROOT` (it looks the
+saved file up under its real path, because the library lists files from the real path of the folder; the first
+continuous-integration run of the release caught that this was compared as configured, which fails for a folder
+reached through a junction, a symbolic link or a short name).
 
 **Not built, on purpose.** Everything section 1 lists as out of scope stays out: no automatic downloads of search
 results, no uploading, no model, no crawling, no paywall or login bypass, no browser session, no CNKI.

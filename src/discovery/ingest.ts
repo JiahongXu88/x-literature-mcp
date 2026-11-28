@@ -9,11 +9,12 @@
  * The network code never holds the Library; it gets the function returned here.
  */
 
+import { realpath } from "node:fs/promises";
 import { join, resolve as resolvePath } from "node:path";
 
 import type { Library, View } from "../library.js";
 import type { Ingest, IngestReport } from "./aggregate.js";
-import { isInside } from "./config.js";
+import { canonicalPath, isInside } from "./config.js";
 
 /** What the host does with a saved PDF: rescan the library folder and parse that one file. */
 async function ingestDownloadedPdf(library: Library, absolutePath: string): Promise<IngestReport> {
@@ -25,7 +26,14 @@ async function ingestDownloadedPdf(library: Library, absolutePath: string): Prom
   }
   if (view.stale) return { indexed: false, paper_id: null, message: `the PDF folder could not be rescanned (${view.staleReason ?? "rescan_failed"}): ${view.staleMessage ?? ""}` };
   const { snapshot } = view;
-  const wanted = resolvePath(absolutePath);
+  // The library lists files from the real path of the PDF folder. The saved file is looked up under its real path
+  // too: the path as configured may spell the folder differently (a junction, a symbolic link, a short name).
+  let wanted = resolvePath(absolutePath);
+  try {
+    wanted = await realpath(wanted);
+  } catch {
+    // gone already: the lookup below reports that the file was not listed
+  }
   const samePath = (a: string, b: string): boolean => (process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b);
   const file = snapshot.files.find((f) => samePath(join(snapshot.realRoot, f.relPath), wanted));
   if (file === undefined) {
@@ -51,6 +59,7 @@ async function ingestDownloadedPdf(library: Library, absolutePath: string): Prom
 
 /** The ingest function for a download folder, or null when the folder is not inside the library. */
 export function createIngest(library: Library, downloadDir: string): Ingest | null {
-  if (!isInside(library.config.pdfRoot, downloadDir)) return null;
+  // both spelled as the file system names them, so that another spelling of the PDF folder is recognised as well
+  if (!isInside(canonicalPath(library.config.pdfRoot), canonicalPath(downloadDir))) return null;
   return (absolutePath) => ingestDownloadedPdf(library, absolutePath);
 }

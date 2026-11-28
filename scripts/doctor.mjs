@@ -26,9 +26,9 @@
  */
 
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -84,9 +84,26 @@ function baseEnvironment() {
   return env;
 }
 
+/** a path as the file system names it: links and short names resolved for the part that exists (the server compares folders this way too) */
+function asNamed(path) {
+  let current = resolve(path);
+  const tail = [];
+  for (;;) {
+    try {
+      const real = realpathSync(current);
+      return tail.length === 0 ? real : join(real, ...tail);
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return resolve(path);
+      tail.unshift(basename(current));
+      current = parent;
+    }
+  }
+}
+
 /** whether `candidate` is `root` itself or below it */
 function isInside(root, candidate) {
-  const rel = relative(resolve(root), resolve(candidate));
+  const rel = relative(asNamed(root), asNamed(candidate));
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
 }
 
@@ -369,8 +386,7 @@ async function main() {
   }
   if (opts.cacheDir !== undefined) {
     const c = opts.cacheDir;
-    const rel = opts.pdfRoot && isAbsolute(opts.pdfRoot) && isAbsolute(c) ? relative(resolve(opts.pdfRoot), resolve(c)) : undefined;
-    const inside = rel !== undefined && (rel === "" || (!rel.startsWith("..") && !isAbsolute(rel)));
+    const inside = opts.pdfRoot !== undefined && isAbsolute(opts.pdfRoot) && isAbsolute(c) && isInside(opts.pdfRoot, c);
     if (!isAbsolute(c)) fail("cache_dir", { path: c, fix: "Use an absolute path" });
     else if (inside) fail("cache_dir", { path: c, fix: "The cache folder must not be inside the PDF folder" });
     else report.checks.cache_dir = { ok: true, path: resolve(c) };

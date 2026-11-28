@@ -350,7 +350,7 @@ npm run doctor -- --self-test     # 安装自检（scripts/doctor.mjs）
 npm run doctor -- --with-discovery --download-dir <绝对路径的文件夹>   # 可选功能自检，不发任何请求
 ```
 
-测试用合成 PDF，不需要真实论文，也不访问公开 API：共 19 个文件、311 条用例，台式机上约 110 秒。持续集成（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）在 Linux 和 Windows 上（Node 22、固定版本的 PyMuPDF）跑 `npm ci`、`npm run typecheck`、`npm test` 和 `node scripts/doctor.mjs --self-test`；除了安装依赖之外没有网络请求。可选功能的三家数据源在测试里用的是本机的模拟服务；针对真实服务的请求形状由 `tests/discovery-live-shape.test.ts` 用录制的应答固定下来；功能关闭时，七个本地工具在一个记录每次连接和域名解析的守卫下跑完整一轮。各测试文件的内容见[英文版的「Development」](README.md#development)。
+测试用合成 PDF，不需要真实论文，也不访问公开 API：共 19 个文件、313 条用例，台式机上约 110 秒。持续集成（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）在 Linux 和 Windows 上（Node 22、固定版本的 PyMuPDF）跑 `npm ci`、`npm run typecheck`、`npm test` 和 `node scripts/doctor.mjs --self-test`；除了安装依赖之外没有网络请求。可选功能的三家数据源在测试里用的是本机的模拟服务；针对真实服务的请求形状由 `tests/discovery-live-shape.test.ts` 用录制的应答固定下来；功能关闭时，七个本地工具在一个记录每次连接和域名解析的守卫下跑完整一轮。各测试文件的内容见[英文版的「Development」](README.md#development)。
 
 ## 版本与变更记录
 
@@ -360,6 +360,7 @@ npm run doctor -- --with-discovery --download-dir <绝对路径的文件夹>   #
   - *下载安全：* 只从数据源声明为开放的地址下载；每个目标和每一跳重定向都在域名解析之后对照本地网络和元数据地址检查；有大小和时间上限；文件先校验是完整的 PDF，再在一个空闲的名字下发布（从不替换已有文件）；旁边的 `.source.json` 记录它来自哪里。
   - *安装自检：* `node scripts/doctor.mjs --with-discovery [--download-dir <文件夹>]` 不向任何公开 API 发请求就能检查可选工具。
   - *发布前对照真实服务核对过，修掉了五个请求缺陷*（用模拟应答的测试没能发现）：Crossref 列表请求了一个该路由拒绝的字段（HTTP 400）；Crossref 单条记录路由被带上了 `select`（HTTP 400）；Crossref 的任何失败都被当成"未找到"；OpenAlex 的排序没有带 `sort=` 参数（HTTP 400）；OpenAlex 的参考文献列表没有请求 `referenced_works`（结果永远是 0）。新增一组回归测试，把真实服务接受的请求形状固定下来。
+  - *这一版的第一次持续集成跑红之后修掉的*（两个平台都红）：下载文件夹在 PDF 文件夹里面时，如果 PDF 文件夹或下载文件夹的路径是以 junction、符号链接或 8.3 短名写的，下载的论文保存并校验成功了，却被报告为"未入库"——库是按文件夹的真实路径列文件的，而下载的文件是按配置里写的路径去找的（Windows 的 CI 机器临时目录就是短名）。现在文件夹规则和这次查找都按文件系统的真实名称比较；另有两条按 Windows 路径写死的配置测试改成了各平台通用。
   - *文档：* 中文说明（本页），以及升级和回退说明。
 - **0.3.0 及更早** — 见英文版的 [Changelog](README.md#changelog)。
 

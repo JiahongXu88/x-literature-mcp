@@ -464,7 +464,7 @@ claude mcp add --scope user x-literature \
 command = "node"
 args = ['<REPO>/dist/server.js']
 default_tools_approval_mode = "prompt"      # the default for every tool of this server; leave download_oa_pdf at it
-tool_timeout_sec = 150                      # a download may take up to 120 s; Codex's default is 60 s
+tool_timeout_sec = 150                      # one copy may take up to 120 s; Codex's default is 60 s
 
 [mcp_servers.x-literature.env]
 X_LIT_PDF_ROOT = '<PDF_ROOT>'
@@ -1012,7 +1012,9 @@ seconds apart; no other tool downloads anything.
    resolution, and the addresses that passed are the ones the connection uses; no credentials in the address. A
    target that fails a check is reported as `unsafe_host` and is not requested.
 3. **Limits per attempt:** 120 seconds, covering name resolution, connection, headers and the whole body; at most
-   80 MB; at most three copies tried; one download at a time; no automatic retry.
+   80 MB; at most three copies tried; one download at a time; no automatic retry. 120 seconds is a limit, not a
+   promise: on a slow link a PDF of several megabytes does not arrive in time, the attempt ends as `timeout` with
+   nothing written, and a browser is the way to get such a file.
 4. **Verified before it counts.** The file must start with `%PDF-` (within its first kilobyte), end with `%%EOF` and
    be as long as the server announced. Otherwise the attempt is `not_a_pdf`, `truncated` or `too_large`, and nothing
    stays in the folder.
@@ -1073,7 +1075,7 @@ npm run doctor -- --self-test     # install check (scripts/doctor.mjs)
 npm run doctor -- --with-discovery --download-dir <an absolute folder>   # optional-feature check; sends no request
 ```
 
-The suite (313 tests in 19 files, about 110 seconds on a desktop PC) covers unit tests of the search normalization,
+The suite (314 tests in 19 files, about 110 seconds on a desktop PC) covers unit tests of the search normalization,
 ranking, outline, identifier and cache primitives; the MCP contract over a raw stdio client and over the SDK client;
 close reading (long pages, special characters, two-column and scanned pages, damaged and abnormal PDFs, section reads,
 cursor binding); search gold sets on generated PDFs with known hits; concurrency (32 concurrent calls × 3 rounds, three
@@ -1133,7 +1135,7 @@ discovery suites is answered by a fake on the loopback interface.
 | A download attempt is `forbidden` or `not_a_pdf` | The site serves its PDF only to a browser session. This is not circumvented; save the file in a browser |
 | A download attempt is `unsafe_host` | The declared address is not `https` on port 443 of a public host (after name resolution). It was not requested; save the file in a browser if you trust the site |
 | A download attempt is `write_failed` | The download folder could not be written (missing rights, no space, folder removed): fix the folder |
-| In Codex, `download_oa_pdf` fails after 60 seconds | Codex's default per-tool timeout is 60 s and a download may take up to 120 s: set `tool_timeout_sec = 150` for this server (see Step 5b) |
+| In Codex, `download_oa_pdf` fails after 60 seconds | Codex's default per-tool timeout is 60 s, and one copy may take up to 120 s (up to three are tried): set `tool_timeout_sec = 150` for this server, or more where several slow copies may be tried (see Step 5b) |
 
 ## Changelog
 
@@ -1164,6 +1166,8 @@ discovery suites is answered by a fake on the loopback interface.
     lists files from the real path of the folder, and the file was looked up under the path as configured (the
     Windows runner keeps its temporary folder under a short name). The folder rules and the lookup now compare
     folders as the file system names them, and two configuration tests written with Windows paths run everywhere.
+  - *Also fixed after the release candidate had been run from a real client:* a download attempt had the 20-second
+    limit of a metadata request instead of the documented 120 seconds (a larger PDF arrived only in part).
   - *Docs:* this section, a Chinese README (`README.zh-CN.md`), and
     [upgrade and roll back](#upgrade-roll-back-uninstall) notes.
 - **0.3.0** — reliability and reading upgrade. Same seven tools, same `paper_id`; see

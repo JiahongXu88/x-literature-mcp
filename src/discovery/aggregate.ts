@@ -13,7 +13,7 @@ import { join } from "node:path";
 
 import { ResponseCache } from "./cache.js";
 import type { DiscoveryConfig } from "./config.js";
-import { PdfDownloader, paperFileName, provenancePath, type Attempt, type DownloadEnv } from "./download.js";
+import { DOWNLOAD_TIMEOUT_MS, PdfDownloader, paperFileName, provenancePath, type Attempt, type DownloadEnv } from "./download.js";
 import { HttpGateway, type HttpEnv } from "./http.js";
 import { arxivAbsUrl, doiUrl, parseRef, titleKey, type ParsedRef } from "./ids.js";
 import { mergeRecords } from "./merge.js";
@@ -310,7 +310,9 @@ export function createDiscovery(deps: DiscoveryDeps): Discovery {
   const openalex: OpenAlexProvider | null = cfg.network.includes("openalex") ? new OpenAlexProvider(ctx) : null;
   const crossref: CrossrefProvider | null = cfg.network.includes("crossref") ? new CrossrefProvider(ctx) : null;
   const arxiv: ArxivProvider | null = cfg.network.includes("arxiv") ? new ArxivProvider(ctx) : null;
-  const downloader: PdfDownloader | null = cfg.downloadDir !== null ? new PdfDownloader(cfg.timeoutMs, deps.downloadEnv ?? {}) : null;
+  // A download attempt has the limit of a download (120 s), never the shorter limit of a metadata request: in a
+  // real client session a larger PDF arrived only in part within those 20 seconds. A longer metadata limit is kept.
+  const downloader: PdfDownloader | null = cfg.downloadDir !== null ? new PdfDownloader(Math.max(cfg.timeoutMs, DOWNLOAD_TIMEOUT_MS), deps.downloadEnv ?? {}) : null;
   const sources = enabledSources(cfg);
 
   /** sources to ask: the requested ones that are enabled, else all enabled ones */

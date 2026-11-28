@@ -260,7 +260,7 @@ Codex 会把文本和 `structuredContent` **两个通道都**发给模型，页�
 
 1. **下载哪些副本。** 只下载数据源声明为这篇论文开放获取副本的地址：arXiv、机构仓库、开放许可下的出版商副本。没有数据源声明开放副本时返回 `no_open_access`；副本没有直接的 PDF 地址（落地页、HTML 阅读器）时返回 `no_direct_pdf`，并给出可以在浏览器里打开的地址。
 2. **每一个请求、每一跳重定向（最多 5 跳）都检查：** 必须是默认端口的 `https`、主机名而不是 IP 字面量；不能是回环、私网、链路本地、组播或云元数据地址——在域名解析**之后**检查，通过检查的地址就是连接实际使用的地址；地址里不能带凭据。没通过检查的目标报 `unsafe_host`，不会被请求。
-3. **每次尝试的上限：** 120 秒（覆盖域名解析、连接、响应头和整个响应体）；最多 80 MB；最多尝试三个副本；一次只下载一个；不自动重试。
+3. **每次尝试的上限：** 120 秒（覆盖域名解析、连接、响应头和整个响应体）；最多 80 MB；最多尝试三个副本；一次只下载一个；不自动重试。120 秒是上限，不是保证：网络慢时，几 MB 的 PDF 在这段时间内下不完，这次尝试以 `timeout` 结束、什么都不写，这种文件用浏览器下载。
 4. **先校验，再算数。** 文件必须以 `%PDF-` 开头（在第一个千字节内）、以 `%%EOF` 结尾，并且和服务器声明的长度一致。否则这次尝试是 `not_a_pdf`、`truncated` 或 `too_large`，文件夹里不留任何东西。
 5. **一步发布。** 数据先写进一个名字唯一的 `.part` 文件，只有最终文件名没被占用时才用它命名。已有文件从不被替换：同样的字节已经在那里 → `already_saved`；同名但是不同的文件 → 新文件加哈希后缀，或者什么都不写。
 6. **留下记录。** 文件旁边的 `<文件名>.source.json` 记录来源地址、重定向后的最终地址、时间、大小、SHA-256、内容类型、数据源声明的许可和版本、标题、年份和标识符。同样的事实也在回答里（`download.saved`），以及检索缓存文件夹里 `downloads.jsonl` 的一行里。
@@ -284,7 +284,7 @@ Codex 会把文本和 `structuredContent` **两个通道都**发给模型，页�
 command = "node"
 args = ['<仓库>/dist/server.js']
 default_tools_approval_mode = "prompt"      # 这个服务器所有工具的默认值；download_oa_pdf 保持用它
-tool_timeout_sec = 150                      # 一次下载可能要 120 秒；Codex 默认 60 秒
+tool_timeout_sec = 150                      # 一个副本可能要 120 秒；Codex 默认 60 秒
 
 [mcp_servers.x-literature.env]
 X_LIT_PDF_ROOT = '<PDF 文件夹>'
@@ -305,7 +305,7 @@ approval_mode = "approve"
 - Codex 对每个 MCP 服务器有 `default_tools_approval_mode`（文档列出的值是 `auto`、`prompt`、`approve`）和按工具的覆盖项 `[mcp_servers.x-literature.tools.<工具>] approval_mode`。每个值具体做什么由 Codex 定义，版本之间变过，以 [Codex 的 MCP 文档](https://developers.openai.com/codex/mcp) 为准。
 - **不要把整个服务器设成一律放行。** `default_tools_approval_mode = "approve"`（包括临时用的 `-c 'mcp_servers.x-literature.default_tools_approval_mode="approve"'`）对这个服务器的每个工具都生效，包括 `download_oa_pdf`（会写文件、会联网下载）和四个查询工具（会把文本发到公开 API）。建议做法：服务器默认 `prompt`；只对你同意"不必每次问我"的本地只读工具，逐个加 `approve`。
 - 非交互运行（`codex exec`）没有人可问。`approval_mode = "approve"` 的工具直接执行；需要审批的工具会被拒绝，错误是 `MCP tool call requires approval, but approval policy is never`（在 Codex CLI 0.172.0 上实测）。不改 `config.toml` 的一次性会话，可以用 `-c` 只给某一个工具临时放行，例如 `-c 'mcp_servers.x-literature.tools.list_papers.approval_mode="approve"'`——要变成永久设置之前先问用户。
-- `download_oa_pdf` 一次可能要 120 秒，而 Codex 默认的单次工具超时是 60 秒：在这个服务器的配置里设 `tool_timeout_sec = 150`。
+- `download_oa_pdf` 一个副本可能要 120 秒（最多尝试三个副本），而 Codex 默认的单次工具超时是 60 秒：在这个服务器的配置里设 `tool_timeout_sec = 150`；如果可能连续遇到几个很慢的副本，就设得更大。
 
 ## 升级、回退、重启
 
@@ -338,7 +338,7 @@ approval_mode = "approve"
 | 下载尝试是 `forbidden` 或 `not_a_pdf` | 站点只对浏览器会话提供 PDF。这里不会绕过；请在浏览器里保存 |
 | 下载尝试是 `unsafe_host` | 声明的地址（域名解析之后）不是公网主机的 `https` 443 端口。它没有被请求；如果信任这个站点，请在浏览器里保存 |
 | 下载尝试是 `write_failed` | 下载文件夹写不进去（没有权限、空间不够、文件夹被删）：修好文件夹 |
-| 在 Codex 里 `download_oa_pdf` 60 秒后失败 | Codex 默认的单次工具超时是 60 秒，而一次下载可能要 120 秒：给这个服务器设 `tool_timeout_sec = 150` |
+| 在 Codex 里 `download_oa_pdf` 60 秒后失败 | Codex 默认的单次工具超时是 60 秒，而一个副本可能要 120 秒（最多尝试三个副本）：给这个服务器设 `tool_timeout_sec = 150`；如果可能连续遇到几个很慢的副本，就设得更大 |
 
 ## 开发
 
@@ -350,7 +350,7 @@ npm run doctor -- --self-test     # 安装自检（scripts/doctor.mjs）
 npm run doctor -- --with-discovery --download-dir <绝对路径的文件夹>   # 可选功能自检，不发任何请求
 ```
 
-测试用合成 PDF，不需要真实论文，也不访问公开 API：共 19 个文件、313 条用例，台式机上约 110 秒。持续集成（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）在 Linux 和 Windows 上（Node 22、固定版本的 PyMuPDF）跑 `npm ci`、`npm run typecheck`、`npm test` 和 `node scripts/doctor.mjs --self-test`；除了安装依赖之外没有网络请求。可选功能的三家数据源在测试里用的是本机的模拟服务；针对真实服务的请求形状由 `tests/discovery-live-shape.test.ts` 用录制的应答固定下来；功能关闭时，七个本地工具在一个记录每次连接和域名解析的守卫下跑完整一轮。各测试文件的内容见[英文版的「Development」](README.md#development)。
+测试用合成 PDF，不需要真实论文，也不访问公开 API：共 19 个文件、314 条用例，台式机上约 110 秒。持续集成（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）在 Linux 和 Windows 上（Node 22、固定版本的 PyMuPDF）跑 `npm ci`、`npm run typecheck`、`npm test` 和 `node scripts/doctor.mjs --self-test`；除了安装依赖之外没有网络请求。可选功能的三家数据源在测试里用的是本机的模拟服务；针对真实服务的请求形状由 `tests/discovery-live-shape.test.ts` 用录制的应答固定下来；功能关闭时，七个本地工具在一个记录每次连接和域名解析的守卫下跑完整一轮。各测试文件的内容见[英文版的「Development」](README.md#development)。
 
 ## 版本与变更记录
 
@@ -361,6 +361,7 @@ npm run doctor -- --with-discovery --download-dir <绝对路径的文件夹>   #
   - *安装自检：* `node scripts/doctor.mjs --with-discovery [--download-dir <文件夹>]` 不向任何公开 API 发请求就能检查可选工具。
   - *发布前对照真实服务核对过，修掉了五个请求缺陷*（用模拟应答的测试没能发现）：Crossref 列表请求了一个该路由拒绝的字段（HTTP 400）；Crossref 单条记录路由被带上了 `select`（HTTP 400）；Crossref 的任何失败都被当成"未找到"；OpenAlex 的排序没有带 `sort=` 参数（HTTP 400）；OpenAlex 的参考文献列表没有请求 `referenced_works`（结果永远是 0）。新增一组回归测试，把真实服务接受的请求形状固定下来。
   - *这一版的第一次持续集成跑红之后修掉的*（两个平台都红）：下载文件夹在 PDF 文件夹里面时，如果 PDF 文件夹或下载文件夹的路径是以 junction、符号链接或 8.3 短名写的，下载的论文保存并校验成功了，却被报告为"未入库"——库是按文件夹的真实路径列文件的，而下载的文件是按配置里写的路径去找的（Windows 的 CI 机器临时目录就是短名）。现在文件夹规则和这次查找都按文件系统的真实名称比较；另有两条按 Windows 路径写死的配置测试改成了各平台通用。
+  - *发布候选经真实客户端跑过后又修掉的：* 一次下载尝试用的是元数据请求的 20 秒上限，而不是文档写的 120 秒（一篇较大的 PDF 只下到了一部分）。
   - *文档：* 中文说明（本页），以及升级和回退说明。
 - **0.3.0 及更早** — 见英文版的 [Changelog](README.md#changelog)。
 

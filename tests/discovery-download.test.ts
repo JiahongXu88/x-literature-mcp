@@ -13,7 +13,7 @@ import type { AddressInfo, LookupFunction } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { createDiscovery, type DiscoveryDeps, type Ingest } from "../src/discovery/aggregate.js";
 import { parseDiscoveryConfig } from "../src/discovery/config.js";
@@ -775,6 +775,8 @@ describe("the download operation (metadata, then transfer)", () => {
     metadataDown?: boolean;
     /** where files are saved (default: a folder below the test's own temp folder) */
     downloadDir?: string;
+    /** the limit of one metadata request (default: the 20 seconds of the settings) */
+    timeoutMs?: number;
   }
 
   function setup(extra: SetupOptions = {}): { d: ReturnType<typeof createDiscovery>; dir: string; net: ReturnType<typeof fakeNet>; metadata: string[] } {
@@ -798,7 +800,7 @@ describe("the download operation (metadata, then transfer)", () => {
     const net = fakeNet(extra.respond ?? (() => wire(200, { "content-type": "application/pdf", "content-length": String(pdf.length) }, pdf)));
     const clock = fakeClock();
     const { config } = parseDiscoveryConfig({}, "C:/cache");
-    const cfg: Config = { ...config, network: ["openalex", "crossref", "arxiv"], downloadDir: dir, cacheDir: extra.cacheDir ?? null };
+    const cfg: Config = { ...config, network: ["openalex", "crossref", "arxiv"], downloadDir: dir, cacheDir: extra.cacheDir ?? null, ...(extra.timeoutMs !== undefined ? { timeoutMs: extra.timeoutMs } : {}) };
     const deps: DiscoveryDeps = {
       cfg,
       httpEnv,
@@ -830,6 +832,34 @@ describe("the download operation (metadata, then transfer)", () => {
       ...extra,
     };
   }
+
+  /** what the clock of a call was set to, in milliseconds: the deadlines the code registered with setTimeout */
+  async function deadlinesOf(run: () => Promise<unknown>): Promise<number[]> {
+    const delays: number[] = [];
+    const realSetTimeout = globalThis.setTimeout;
+    const spy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: (...args: unknown[]) => void, ms?: number, ...rest: unknown[]) => {
+      delays.push(ms ?? 0);
+      return realSetTimeout(fn, ms, ...rest);
+    }) as unknown as typeof setTimeout);
+    try {
+      await run();
+    } finally {
+      spy.mockRestore();
+    }
+    return delays;
+  }
+
+  it("gives a download attempt its own limit of 120 seconds, not the 20 seconds of a metadata request", async () => {
+    // found in a real client session: a larger PDF arrived only in part within the limit of a metadata request
+    const first = setup();
+    expect(await deadlinesOf(() => first.d.download({ id: "10.1000/w1" }))).toEqual([120_000]);
+    // a metadata limit set higher than that is kept for downloads too
+    const longer = setup({ timeoutMs: 150_000 });
+    expect(await deadlinesOf(() => longer.d.download({ id: "10.1000/w1" }))).toEqual([150_000]);
+    // a metadata request itself keeps the limit of the settings
+    const short = setup({ timeoutMs: 5_000 });
+    expect(await deadlinesOf(() => short.d.download({ id: "10.1000/w1" }))).toEqual([120_000]);
+  });
 
   it("looks the paper up, saves the declared open-access copy and reports exactly how far the full text got", async () => {
     const { d, dir, metadata } = setup();

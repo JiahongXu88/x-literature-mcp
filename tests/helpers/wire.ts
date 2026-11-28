@@ -67,6 +67,15 @@ export function filesBelow(dir: string): string[] {
 
 export const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
+/** What a test server inherits from the developer's shell: everything except the optional-feature settings, which each test states itself. */
+export function baseEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (/^X_LIT_(DISCOVERY|OA_DOWNLOAD|OPENALEX|TEST_)/u.test(key)) delete env[key];
+  }
+  return env;
+}
+
 export interface CallRecord {
   name: string;
   args: Record<string, unknown>;
@@ -108,7 +117,7 @@ export class Wire {
 
   static async start(env: Env, protocolVersion = "2025-06-18", clientName = "x-lit-test"): Promise<Wire> {
     const wire = new Wire();
-    const child = spawn(process.execPath, [SERVER], { env: { ...process.env, ...env }, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+    const child = spawn(process.execPath, [SERVER], { env: { ...baseEnv(), ...env }, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
     wire.child = child;
     wire.pid = child.pid;
     wire.exited = new Promise((r) => {

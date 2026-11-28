@@ -1,0 +1,1688 @@
+{
+  "server": {
+    "name": "x-literature",
+    "version": "0.3.0"
+  },
+  "tools": [
+    {
+      "name": "list_papers",
+      "title": "List papers",
+      "description": "List PDFs in the configured literature folder (de-duplicated by SHA-256). Returns paper_id, file name, title candidate, page count, parse status, and a `scope` block (library size, index state, index generation). Never returns full text. Indexes not-yet-parsed PDFs on first call.",
+      "inputSchema": {
+        "type": "object",
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "limit": {
+            "description": "default 50",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200
+          },
+          "offset": {
+            "description": "default 0",
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "query": {
+            "description": "case-insensitive substring filter on file name / title candidate",
+            "type": "string",
+            "maxLength": 200
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "openWorldHint": false
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "total": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "returned": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "next_offset": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "papers": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "paper_id": {
+                  "type": "string",
+                  "pattern": "^p[0-9a-f]{16}$"
+                },
+                "file_name": {
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                },
+                "title_candidate": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "text": {
+                          "type": "string"
+                        },
+                        "method": {
+                          "type": "string"
+                        },
+                        "confidence": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "text",
+                        "method",
+                        "confidence"
+                      ],
+                      "additionalProperties": {}
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "page_count": {
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "minimum": -9007199254740991,
+                      "maximum": 9007199254740991
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "sha256_prefix": {
+                  "type": "string"
+                },
+                "parse_status": {
+                  "type": "string",
+                  "enum": [
+                    "ok",
+                    "partial",
+                    "failed",
+                    "not_indexed"
+                  ]
+                },
+                "references_found": {
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "minimum": -9007199254740991,
+                      "maximum": 9007199254740991
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "pages_needing_visual_review": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "minimum": -9007199254740991,
+                    "maximum": 9007199254740991
+                  }
+                },
+                "duplicate_paths": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "required": [
+                "paper_id",
+                "file_name",
+                "path",
+                "title_candidate",
+                "page_count",
+                "sha256_prefix",
+                "parse_status",
+                "references_found",
+                "pages_needing_visual_review",
+                "duplicate_paths"
+              ],
+              "additionalProperties": {}
+            }
+          },
+          "scope": {
+            "type": "object",
+            "properties": {
+              "corpus": {
+                "type": "string"
+              },
+              "library": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": {}
+              },
+              "index": {
+                "type": "object",
+                "properties": {
+                  "generation": {
+                    "type": "integer",
+                    "minimum": -9007199254740991,
+                    "maximum": 9007199254740991
+                  },
+                  "stale": {
+                    "type": "boolean"
+                  },
+                  "extract_version": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "generation",
+                  "stale",
+                  "extract_version"
+                ],
+                "additionalProperties": {}
+              }
+            },
+            "required": [
+              "corpus",
+              "library",
+              "index"
+            ],
+            "additionalProperties": {}
+          }
+        },
+        "required": [
+          "total",
+          "offset",
+          "returned",
+          "next_offset",
+          "papers",
+          "scope"
+        ],
+        "additionalProperties": {}
+      }
+    },
+    {
+      "name": "get_paper_structure",
+      "title": "Get paper structure",
+      "description": "Page count, the section `outline` (native PDF bookmarks, else headings inferred from fonts — each entry says which and how sure it is, and that page_end is only an upper bound), legacy `bookmarks`/`sections`, per-page text coverage and quality flags, References location, and the `source_version` that read cursors are bound to. Inferred items are marked and may be wrong. parse_status=partial (see notes) when pages have no or little text, the text is garbled, or the PDF file was damaged and repaired (pdf_repaired).",
+      "inputSchema": {
+        "type": "object",
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "paper_id": {
+            "type": "string",
+            "pattern": "^p[0-9a-f]{16}$"
+          }
+        },
+        "required": [
+          "paper_id"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "openWorldHint": false
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "paper_id": {
+            "type": "string",
+            "pattern": "^p[0-9a-f]{16}$"
+          },
+          "file_name": {
+            "type": "string"
+          },
+          "page_count": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "parse_status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "partial"
+            ]
+          },
+          "title_candidate": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "text": {
+                    "type": "string"
+                  },
+                  "method": {
+                    "type": "string"
+                  },
+                  "confidence": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "text",
+                  "method",
+                  "confidence"
+                ],
+                "additionalProperties": {}
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "bookmarks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "level": {
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991
+                },
+                "title": {
+                  "type": "string"
+                },
+                "page": {
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991
+                },
+                "source": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "level",
+                "title",
+                "page",
+                "source"
+              ],
+              "additionalProperties": {}
+            }
+          },
+          "sections": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {},
+              "additionalProperties": {}
+            }
+          },
+          "references": {
+            "type": "object",
+            "properties": {
+              "status": {
+                "type": "string"
+              },
+              "entries": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              }
+            },
+            "required": [
+              "status",
+              "entries"
+            ],
+            "additionalProperties": {}
+          },
+          "pages": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "page": {
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991
+                },
+                "chars": {
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991
+                },
+                "images": {
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991
+                },
+                "flags": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "required": [
+                "page",
+                "chars",
+                "images",
+                "flags"
+              ],
+              "additionalProperties": {}
+            }
+          },
+          "pages_needing_visual_review": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": -9007199254740991,
+              "maximum": 9007199254740991
+            }
+          },
+          "reading_order_warning": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "notes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "extraction": {
+            "type": "object",
+            "properties": {
+              "method": {
+                "type": "string"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "method",
+              "version"
+            ],
+            "additionalProperties": {}
+          },
+          "source_version": {
+            "type": "object",
+            "properties": {
+              "sha256": {
+                "type": "string"
+              },
+              "extract_version": {
+                "type": "string"
+              },
+              "text_sha256_16": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "sha256",
+              "extract_version",
+              "text_sha256_16"
+            ],
+            "additionalProperties": {}
+          },
+          "outline": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "index": {
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991
+                },
+                "title": {
+                  "type": "string"
+                },
+                "level": {
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "minimum": -9007199254740991,
+                      "maximum": 9007199254740991
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "page_start": {
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991
+                },
+                "page_end": {
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991
+                },
+                "page_end_basis": {
+                  "type": "string"
+                },
+                "source": {
+                  "type": "string"
+                },
+                "confidence": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "index",
+                "title",
+                "level",
+                "page_start",
+                "page_end",
+                "page_end_basis",
+                "source",
+                "confidence"
+              ],
+              "additionalProperties": {}
+            }
+          }
+        },
+        "required": [
+          "paper_id",
+          "file_name",
+          "page_count",
+          "parse_status",
+          "title_candidate",
+          "bookmarks",
+          "sections",
+          "references",
+          "pages",
+          "pages_needing_visual_review",
+          "reading_order_warning",
+          "notes",
+          "extraction",
+          "source_version",
+          "outline"
+        ],
+        "additionalProperties": {}
+      }
+    },
+    {
+      "name": "read_paper_pages",
+      "title": "Read paper pages",
+      "description": "Text of a page range (1-based physical PDF pages, at most 10 pages per call) or of one section, each page kept separate with its real page number. ONE JSON object: per page chars_returned / page_chars / from_offset / to_offset / truncated / flags / render_hint / text_sha256_16 / text, plus next (exact continuation point, null when nothing follows), source_version and complete. complete=false means the requested range was cut (by max_chars or the page cap) and MUST be continued: follow next until it is null; pass cursor = next for a version-checked continuation that cannot skip or repeat text. max_chars bounds the returned page text only (default 12000) and travels with the cursor. PDF text layer only: check formulas, tables, two-column order and pages with a render_hint via render_paper_page.",
+      "inputSchema": {
+        "type": "object",
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "paper_id": {
+            "type": "string",
+            "pattern": "^p[0-9a-f]{16}$"
+          },
+          "start_page": {
+            "description": "first page (1-based); default 1 when `section` is given",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "end_page": {
+            "description": "last page, inclusive; default = start_page",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "max_chars": {
+            "description": "default 12000; bounds the sum of page text characters returned",
+            "type": "integer",
+            "minimum": 500,
+            "maximum": 60000
+          },
+          "char_offset": {
+            "description": "skip this many characters of start_page (continuation)",
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "cursor": {
+            "description": "the `next` object of a previous read: version-checked continuation that resumes exactly where the last call stopped (keeps its max_chars unless max_chars is passed again; cannot be combined with start_page / end_page / char_offset)",
+            "type": "object",
+            "properties": {
+              "start_page": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "char_offset": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "end_page": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "stop_at_end": {
+                "type": "boolean"
+              },
+              "max_chars": {
+                "type": "integer",
+                "minimum": 500,
+                "maximum": 60000
+              },
+              "section_index": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "start_page"
+            ],
+            "additionalProperties": {}
+          },
+          "section": {
+            "description": "read one section of get_paper_structure.outline by title, e.g. \"3 实验\", \"Introduction\", \"Results@7\" (start page of repeated titles)",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        },
+        "required": [
+          "paper_id"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "openWorldHint": false
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "paper_id": {
+            "type": "string",
+            "pattern": "^p[0-9a-f]{16}$"
+          },
+          "source_version": {
+            "type": "object",
+            "properties": {
+              "sha256": {
+                "type": "string"
+              },
+              "extract_version": {
+                "type": "string"
+              },
+              "text_sha256_16": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "sha256",
+              "extract_version",
+              "text_sha256_16"
+            ],
+            "additionalProperties": {}
+          },
+          "page_count": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "page_numbering": {
+            "type": "string"
+          },
+          "requested": {
+            "type": "object",
+            "properties": {
+              "start_page": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              "end_page": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              }
+            },
+            "required": [
+              "start_page",
+              "end_page"
+            ],
+            "additionalProperties": {}
+          },
+          "section": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": {}
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "pages": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "page": {
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991
+                },
+                "chars_returned": {
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991
+                },
+                "page_chars": {
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991
+                },
+                "from_offset": {
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991
+                },
+                "to_offset": {
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991
+                },
+                "truncated": {
+                  "type": "boolean"
+                },
+                "flags": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "text_sha256_16": {
+                  "type": "string"
+                },
+                "render_hint": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "reasons": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "advice": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "reasons",
+                        "advice"
+                      ],
+                      "additionalProperties": {}
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "text": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "page",
+                "chars_returned",
+                "page_chars",
+                "from_offset",
+                "to_offset",
+                "truncated",
+                "flags",
+                "text_sha256_16",
+                "render_hint",
+                "text"
+              ],
+              "additionalProperties": {}
+            }
+          },
+          "returned": {
+            "type": "object",
+            "properties": {
+              "pages": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991
+                }
+              },
+              "chars": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              }
+            },
+            "required": [
+              "pages",
+              "chars"
+            ],
+            "additionalProperties": {}
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "complete": {
+            "type": "boolean"
+          },
+          "next": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "start_page": {
+                    "type": "integer",
+                    "minimum": -9007199254740991,
+                    "maximum": 9007199254740991
+                  },
+                  "char_offset": {
+                    "type": "integer",
+                    "minimum": -9007199254740991,
+                    "maximum": 9007199254740991
+                  },
+                  "version": {
+                    "type": "string"
+                  },
+                  "end_page": {
+                    "type": "integer",
+                    "minimum": -9007199254740991,
+                    "maximum": 9007199254740991
+                  },
+                  "stop_at_end": {
+                    "type": "boolean"
+                  },
+                  "max_chars": {
+                    "type": "integer",
+                    "minimum": -9007199254740991,
+                    "maximum": 9007199254740991
+                  },
+                  "section_index": {
+                    "type": "integer",
+                    "minimum": -9007199254740991,
+                    "maximum": 9007199254740991
+                  }
+                },
+                "required": [
+                  "start_page",
+                  "char_offset",
+                  "version"
+                ],
+                "additionalProperties": {}
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "next_note": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "paper_id",
+          "source_version",
+          "page_count",
+          "page_numbering",
+          "requested",
+          "section",
+          "pages",
+          "returned",
+          "truncated",
+          "complete",
+          "next",
+          "next_note"
+        ],
+        "additionalProperties": {}
+      }
+    },
+    {
+      "name": "render_paper_page",
+      "title": "Render paper page",
+      "description": "Render ONE page as a PNG image (for checking formulas, tables, figures, two-column reading order). scale 0.5–3 (default 1.5); longest edge capped at 2400 px. The JSON part carries source_sha256 (the exact PDF version rendered), page flags and a render_hint. The image is the source of truth where the text layer is garbled or reordered.",
+      "inputSchema": {
+        "type": "object",
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "paper_id": {
+            "type": "string",
+            "pattern": "^p[0-9a-f]{16}$"
+          },
+          "page": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "scale": {
+            "type": "number",
+            "minimum": 0.5,
+            "maximum": 3
+          }
+        },
+        "required": [
+          "paper_id",
+          "page"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "openWorldHint": false
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "paper_id": {
+            "type": "string",
+            "pattern": "^p[0-9a-f]{16}$"
+          },
+          "page": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "page_count": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "width": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "height": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "scale": {
+            "type": "number"
+          },
+          "source_sha256": {
+            "type": "string"
+          },
+          "page_flags": {
+            "anyOf": [
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "render_hint": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "reasons": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "advice": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "reasons",
+                  "advice"
+                ],
+                "additionalProperties": {}
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "paper_id",
+          "page",
+          "page_count",
+          "width",
+          "height",
+          "scale",
+          "source_sha256",
+          "page_flags",
+          "render_hint"
+        ],
+        "additionalProperties": {}
+      }
+    },
+    {
+      "name": "get_paper_references",
+      "title": "Get paper references",
+      "description": "Reference-list entries as printed (raw_text) with PDF page numbers, plus candidate fields (number/authors/year/title/venue/DOI/arXiv) parsed by deterministic rules, and `ids` (normalized DOI / arXiv id with version and resolver URL, only when the printed text contains one). Fields are unverified candidates (fields.year only when quality.year=verified_by_pattern; otherwise see candidates/issues); text left out as another article's (continuation-marker evidence) is listed in 'excluded' with its page. A citation says nothing about inheritance or experimental comparison.",
+      "inputSchema": {
+        "type": "object",
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "paper_id": {
+            "type": "string",
+            "pattern": "^p[0-9a-f]{16}$"
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "limit": {
+            "description": "default 50",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200
+          }
+        },
+        "required": [
+          "paper_id"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "openWorldHint": false
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "paper_id": {
+            "type": "string",
+            "pattern": "^p[0-9a-f]{16}$"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "found",
+              "not_found"
+            ]
+          },
+          "style": {
+            "type": "string"
+          },
+          "heading": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "page": {
+                    "type": "integer",
+                    "minimum": -9007199254740991,
+                    "maximum": 9007199254740991
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "page",
+                  "text"
+                ],
+                "additionalProperties": {}
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "total": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "next_offset": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "returned": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "issues": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "excluded": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "page": {
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991
+                },
+                "reason": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "page",
+                "reason"
+              ],
+              "additionalProperties": {}
+            }
+          },
+          "extraction_method": {
+            "type": "string"
+          },
+          "entries": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "index": {
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991
+                },
+                "raw_text": {
+                  "type": "string"
+                },
+                "page_start": {
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991
+                },
+                "page_end": {
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991
+                },
+                "fields": {
+                  "type": "object",
+                  "properties": {},
+                  "additionalProperties": {}
+                },
+                "issues": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "quality": {
+                  "type": "object",
+                  "properties": {
+                    "year": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "year"
+                  ],
+                  "additionalProperties": {}
+                },
+                "ids": {
+                  "type": "object",
+                  "properties": {},
+                  "additionalProperties": {}
+                }
+              },
+              "required": [
+                "index",
+                "raw_text",
+                "page_start",
+                "page_end",
+                "fields",
+                "issues",
+                "quality"
+              ],
+              "additionalProperties": {}
+            }
+          },
+          "source_version": {
+            "type": "object",
+            "properties": {
+              "sha256": {
+                "type": "string"
+              },
+              "extract_version": {
+                "type": "string"
+              },
+              "text_sha256_16": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "sha256",
+              "extract_version",
+              "text_sha256_16"
+            ],
+            "additionalProperties": {}
+          }
+        },
+        "required": [
+          "paper_id",
+          "status",
+          "style",
+          "heading",
+          "total",
+          "offset",
+          "next_offset",
+          "returned",
+          "truncated",
+          "issues",
+          "excluded",
+          "extraction_method",
+          "entries",
+          "source_version"
+        ],
+        "additionalProperties": {}
+      }
+    },
+    {
+      "name": "search_papers",
+      "title": "Search papers",
+      "description": "Keyword search over the text of the LOCAL, indexed PDFs (no network, no semantic search). Matching ignores case, whitespace, hyphens and full/half-width form; snippets and char_offset come from the original page text. mode: page_and (default; every term on the same page), phrase (whole query contiguous on a page), or (any term; more distinct terms rank first), doc_and (every term somewhere in the paper). Returns per-term evidence, a scope block (library size, index state, index generation, limit, truncated) and reread hints; re-read hits with read_paper_pages. 0 hits only means no indexed local page matched in this mode — never that the literature lacks the topic; term_stats then shows which term was rare. Query ≤ 200 chars, ≤ 10 terms. `expand` adds caller-supplied alternatives (shown in the result; such hits are exact=false).",
+      "inputSchema": {
+        "type": "object",
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "query": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "paper_ids": {
+            "maxItems": 200,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^p[0-9a-f]{16}$"
+            }
+          },
+          "limit": {
+            "description": "default 20",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          },
+          "mode": {
+            "description": "default page_and",
+            "type": "string",
+            "enum": [
+              "page_and",
+              "phrase",
+              "or",
+              "doc_and"
+            ]
+          },
+          "expand": {
+            "description": "explicit alternatives per query term, e.g. {\"occlusion\": [\"遮挡\", \"occluded\"]}; never applied automatically",
+            "type": "object",
+            "propertyNames": {
+              "type": "string"
+            },
+            "additionalProperties": {
+              "minItems": 1,
+              "maxItems": 10,
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        },
+        "required": [
+          "query"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "openWorldHint": false
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string"
+          },
+          "terms": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "page_and",
+              "phrase",
+              "or",
+              "doc_and"
+            ]
+          },
+          "hit_unit": {
+            "type": "string",
+            "enum": [
+              "page",
+              "paper"
+            ]
+          },
+          "papers_searched": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "papers_unavailable": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "total_hit_pages": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "returned": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "no_hits"
+            ]
+          },
+          "hits": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "paper_id": {
+                  "type": "string",
+                  "pattern": "^p[0-9a-f]{16}$"
+                },
+                "file_name": {
+                  "type": "string"
+                },
+                "page": {
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991
+                },
+                "match_count": {
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991
+                },
+                "char_offset": {
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991
+                },
+                "snippet": {
+                  "type": "string"
+                },
+                "reread": {
+                  "type": "object",
+                  "properties": {
+                    "tool": {
+                      "type": "string"
+                    },
+                    "paper_id": {
+                      "type": "string",
+                      "pattern": "^p[0-9a-f]{16}$"
+                    },
+                    "start_page": {
+                      "type": "integer",
+                      "minimum": -9007199254740991,
+                      "maximum": 9007199254740991
+                    }
+                  },
+                  "required": [
+                    "tool",
+                    "paper_id",
+                    "start_page"
+                  ],
+                  "additionalProperties": {}
+                },
+                "rank": {
+                  "type": "object",
+                  "properties": {
+                    "exact": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "exact"
+                  ],
+                  "additionalProperties": {}
+                },
+                "terms": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "term": {
+                        "type": "string"
+                      },
+                      "normalized": {
+                        "type": "string"
+                      },
+                      "matched_as": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "count": {
+                        "type": "integer",
+                        "minimum": -9007199254740991,
+                        "maximum": 9007199254740991
+                      },
+                      "page": {
+                        "type": "integer",
+                        "minimum": -9007199254740991,
+                        "maximum": 9007199254740991
+                      },
+                      "char_offset": {
+                        "type": "integer",
+                        "minimum": -9007199254740991,
+                        "maximum": 9007199254740991
+                      },
+                      "snippet": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "term",
+                      "normalized",
+                      "matched_as",
+                      "count",
+                      "page",
+                      "char_offset"
+                    ],
+                    "additionalProperties": {}
+                  }
+                }
+              },
+              "required": [
+                "paper_id",
+                "file_name",
+                "page",
+                "match_count",
+                "char_offset",
+                "snippet",
+                "reread",
+                "rank",
+                "terms"
+              ],
+              "additionalProperties": {}
+            }
+          },
+          "scope": {
+            "type": "object",
+            "properties": {
+              "corpus": {
+                "type": "string"
+              },
+              "library": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": {}
+              },
+              "index": {
+                "type": "object",
+                "properties": {
+                  "generation": {
+                    "type": "integer",
+                    "minimum": -9007199254740991,
+                    "maximum": 9007199254740991
+                  },
+                  "stale": {
+                    "type": "boolean"
+                  },
+                  "extract_version": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "generation",
+                  "stale",
+                  "extract_version"
+                ],
+                "additionalProperties": {}
+              }
+            },
+            "required": [
+              "corpus",
+              "library",
+              "index"
+            ],
+            "additionalProperties": {}
+          }
+        },
+        "required": [
+          "query",
+          "terms",
+          "mode",
+          "hit_unit",
+          "papers_searched",
+          "papers_unavailable",
+          "total_hit_pages",
+          "returned",
+          "truncated",
+          "status",
+          "hits",
+          "scope"
+        ],
+        "additionalProperties": {}
+      }
+    },
+    {
+      "name": "refresh_index",
+      "title": "Refresh index",
+      "description": "Rescan the PDF folder and (re)build the local derived cache. Never modifies PDFs. force=true re-parses every paper; rehash=true re-reads every file to verify its content hash (otherwise unchanged size/mtime is trusted); by default only new/changed files are parsed. One failing file does not stop the others; status=partial names them. If the folder cannot be scanned the call fails and the previous index stays in service.",
+      "inputSchema": {
+        "type": "object",
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "force": {
+            "type": "boolean"
+          },
+          "rehash": {
+            "type": "boolean"
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "partial"
+            ]
+          },
+          "files_found": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "unique_papers": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "duplicate_files": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "parsed_now": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "reused_from_cache": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "partial": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "failed": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "paper_id": {
+                  "type": "string",
+                  "pattern": "^p[0-9a-f]{16}$"
+                },
+                "code": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "paper_id",
+                "code"
+              ],
+              "additionalProperties": {}
+            }
+          },
+          "elapsed_ms": {
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
+          "scope": {
+            "type": "object",
+            "properties": {
+              "corpus": {
+                "type": "string"
+              },
+              "library": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": {}
+              },
+              "index": {
+                "type": "object",
+                "properties": {
+                  "generation": {
+                    "type": "integer",
+                    "minimum": -9007199254740991,
+                    "maximum": 9007199254740991
+                  },
+                  "stale": {
+                    "type": "boolean"
+                  },
+                  "extract_version": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "generation",
+                  "stale",
+                  "extract_version"
+                ],
+                "additionalProperties": {}
+              }
+            },
+            "required": [
+              "corpus",
+              "library",
+              "index"
+            ],
+            "additionalProperties": {}
+          }
+        },
+        "required": [
+          "status",
+          "files_found",
+          "unique_papers",
+          "duplicate_files",
+          "parsed_now",
+          "reused_from_cache",
+          "partial",
+          "failed",
+          "elapsed_ms",
+          "scope"
+        ],
+        "additionalProperties": {}
+      }
+    }
+  ]
+}

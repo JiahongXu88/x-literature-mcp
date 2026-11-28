@@ -14,7 +14,7 @@ import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-import { PYTHON, TOOLS } from "./helpers/wire.js";
+import { PYTHON, TOOLS, baseEnv } from "./helpers/wire.js";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const SERVER = join(ROOT, "dist", "server.js");
@@ -60,7 +60,7 @@ beforeAll(async () => {
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [SERVER],
-    env: { ...process.env, X_LIT_PDF_ROOT: pdfRoot, X_LIT_CACHE_DIR: cacheDir } as Record<string, string>,
+    env: { ...baseEnv(), X_LIT_PDF_ROOT: pdfRoot, X_LIT_CACHE_DIR: cacheDir } as Record<string, string>,
     stderr: "pipe",
   });
   client = new Client({ name: "e2e", version: "0.0.0" });
@@ -232,7 +232,7 @@ describe("MCP stdio server (SDK client)", () => {
 
 describe("process behaviour", () => {
   it("stdout carries only JSON-RPC; missing X_LIT_PDF_ROOT fails fast on stderr", async () => {
-    const child = spawn(process.execPath, [SERVER], { env: { ...process.env, X_LIT_PDF_ROOT: "" } });
+    const child = spawn(process.execPath, [SERVER], { env: { ...baseEnv(), X_LIT_PDF_ROOT: "" } });
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (d) => (stdout += d));
@@ -242,14 +242,14 @@ describe("process behaviour", () => {
     expect(stdout).toBe("");
     expect(stderr).toContain("X_LIT_PDF_ROOT");
 
-    const legacy = spawn(process.execPath, [SERVER], { env: { ...process.env, X_LIT_PDF_ROOT: "", MOT_LIT_PDF_ROOT: "C:/nowhere" } });
+    const legacy = spawn(process.execPath, [SERVER], { env: { ...baseEnv(), X_LIT_PDF_ROOT: "", MOT_LIT_PDF_ROOT: "C:/nowhere" } });
     let legacyErr = "";
     legacy.stderr.on("data", (d) => (legacyErr += d));
     const legacyCode = await new Promise<number | null>((r) => legacy.on("exit", r));
     expect(legacyCode).toBe(2);
     expect(legacyErr).toContain("MOT_LIT_PDF_ROOT");
 
-    const ok = spawn(process.execPath, [SERVER], { env: { ...process.env, X_LIT_PDF_ROOT: pdfRoot, X_LIT_CACHE_DIR: cacheDir } });
+    const ok = spawn(process.execPath, [SERVER], { env: { ...baseEnv(), X_LIT_PDF_ROOT: pdfRoot, X_LIT_CACHE_DIR: cacheDir } });
     let out = "";
     ok.stdout.on("data", (d) => (out += d));
     ok.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "raw", version: "0" } } })}\n`);

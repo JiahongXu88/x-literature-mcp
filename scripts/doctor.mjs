@@ -11,10 +11,17 @@
  *     own folder, which builds the normal cache),
  *   - verifies the result contract: every tool has an object outputSchema, and every
  *     result is one JSON object, identical in the text block and in structuredContent,
+ *   - with `--with-discovery`: starts the server with the optional public-discovery tools
+ *     switched on and checks which tools it offers and how they are annotated
+ *     (`--download-dir DIR` adds the open-access download tool). No request is sent to any
+ *     public API: the only tool call is one with invalid arguments, which is refused locally.
+ *     Without these flags the optional settings of your shell are ignored, so the checks
+ *     describe the server as it behaves by default,
  *   - prints the absolute paths to put into an MCP client configuration.
  *
  * Usage: node scripts/doctor.mjs [--self-test] [--pdf-root DIR] [--cache-dir DIR]
- *                                [--python EXE] [--timeout SECONDS] [--json]
+ *                                [--python EXE] [--timeout SECONDS]
+ *                                [--with-discovery] [--download-dir DIR] [--json]
  * Exit code: 0 = all requested checks passed, 1 = a check failed, 2 = bad usage.
  */
 
@@ -27,10 +34,20 @@ import { fileURLToPath } from "node:url";
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const SERVER = join(ROOT, "dist", "server.js");
 const EXPECTED_TOOLS = ["get_paper_references", "get_paper_structure", "list_papers", "read_paper_pages", "refresh_index", "render_paper_page", "search_papers"];
+/** the optional tools (public APIs, network): four lookups, and one more with a download folder */
+const OPTIONAL_LOOKUP_TOOLS = ["count_public_papers", "discover_public_papers", "resolve_public_paper", "trace_public_citations"];
+const OPTIONAL_DOWNLOAD_TOOL = "download_oa_pdf";
+const OPTIONAL_ANNOTATIONS = {
+  lookup: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  download: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+};
+const PROVIDERS = "openalex,crossref,arxiv";
+/** settings of the optional feature that a shell may carry; the default checks run without them */
+const OPTIONAL_SETTING = /^X_LIT_(DISCOVERY|OA_DOWNLOAD|OPENALEX)/;
 const WIN = process.platform === "win32";
 
 function parseArgs(argv) {
-  const opts = { selfTest: false, json: false, pdfRoot: undefined, cacheDir: undefined, python: undefined, timeout: 600 };
+  const opts = { selfTest: false, json: false, pdfRoot: undefined, cacheDir: undefined, python: undefined, timeout: 600, withDiscovery: false, downloadDir: undefined };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     const value = () => {
@@ -39,6 +56,8 @@ function parseArgs(argv) {
       return v;
     };
     if (arg === "--self-test") opts.selfTest = true;
+    else if (arg === "--with-discovery") opts.withDiscovery = true;
+    else if (arg === "--download-dir") opts.downloadDir = value();
     else if (arg === "--json") opts.json = true;
     else if (arg === "--pdf-root") opts.pdfRoot = value();
     else if (arg === "--cache-dir") opts.cacheDir = value();
@@ -48,13 +67,27 @@ function parseArgs(argv) {
     else usage(`unknown argument: ${arg}`);
   }
   if (!(opts.timeout > 0)) usage("--timeout must be a positive number of seconds");
+  if (opts.downloadDir !== undefined && !opts.withDiscovery) usage("--download-dir needs --with-discovery");
   return opts;
 }
 
 function usage(message) {
   if (message) process.stderr.write(`doctor: ${message}\n`);
-  process.stderr.write("usage: node scripts/doctor.mjs [--self-test] [--pdf-root DIR] [--cache-dir DIR] [--python EXE] [--timeout SECONDS] [--json]\n");
+  process.stderr.write("usage: node scripts/doctor.mjs [--self-test] [--pdf-root DIR] [--cache-dir DIR] [--python EXE] [--timeout SECONDS] [--with-discovery] [--download-dir DIR] [--json]\n");
   process.exit(message ? 2 : 0);
+}
+
+/** the process environment without the optional-feature settings */
+function baseEnvironment() {
+  const env = {};
+  for (const [key, value] of Object.entries(process.env)) if (!OPTIONAL_SETTING.test(key)) env[key] = value;
+  return env;
+}
+
+/** whether `candidate` is `root` itself or below it */
+function isInside(root, candidate) {
+  const rel = relative(resolve(root), resolve(candidate));
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
 }
 
 const PY_PROBE = "import json, sys\ntry:\n    import pymupdf\n    v = getattr(pymupdf, '__version__', None) or getattr(pymupdf, 'VersionBind', 'unknown')\nexcept Exception as e:\n    v = None\nprint(json.dumps({'executable': sys.executable, 'python': '%d.%d.%d' % sys.version_info[:3], 'ok_version': sys.version_info >= (3, 9), 'pymupdf': v}))";
@@ -103,12 +136,13 @@ function countPdfs(dir, limit = 100_000) {
 }
 
 /**
- * Starts the built server once and runs read-only tool calls.
+ * Starts the built server once and runs tool calls.
  * Every call is checked against the result contract of 0.3.0: one JSON object, identical in the
  * text block and in `structuredContent`, an object `outputSchema` on every tool.
+ * `env` adds settings of the optional feature; `expectedTools` is the tool list the server must offer.
  */
-async function smoke({ pdfRoot, cacheDir, python, timeoutMs, calls }) {
-  const env = { ...process.env, X_LIT_PDF_ROOT: pdfRoot, X_LIT_PYTHON: python };
+async function smoke({ pdfRoot, cacheDir, python, timeoutMs, calls, env: extraEnv = {}, expectedTools = EXPECTED_TOOLS }) {
+  const env = { ...baseEnvironment(), ...extraEnv, X_LIT_PDF_ROOT: pdfRoot, X_LIT_PYTHON: python };
   if (cacheDir) env.X_LIT_CACHE_DIR = cacheDir;
   else delete env.X_LIT_CACHE_DIR;
   const child = spawn(process.execPath, [SERVER], { env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
@@ -116,6 +150,7 @@ async function smoke({ pdfRoot, cacheDir, python, timeoutMs, calls }) {
   child.stderr.on("data", (d) => (stderr = (stderr + d).slice(-4000)));
   const pending = new Map();
   let buf = "";
+  let nonProtocol = 0;
   child.stdout.setEncoding("utf8");
   child.stdout.on("data", (d) => {
     buf += d;
@@ -128,6 +163,7 @@ async function smoke({ pdfRoot, cacheDir, python, timeoutMs, calls }) {
       try {
         msg = JSON.parse(line);
       } catch {
+        nonProtocol += 1; // stdout is the protocol channel: anything else is a defect
         continue;
       }
       if (msg.id !== undefined && pending.has(msg.id)) {
@@ -158,15 +194,29 @@ async function smoke({ pdfRoot, cacheDir, python, timeoutMs, calls }) {
     const tools = await request("tools/list", {});
     if (tools.error) throw new Error(`tools/list: ${tools.error.message}`);
     result.tools = tools.result.tools.map((t) => t.name).sort();
-    if (JSON.stringify(result.tools) !== JSON.stringify(EXPECTED_TOOLS)) throw new Error(`unexpected tool list: ${result.tools.join(", ")}`);
+    if (JSON.stringify(result.tools) !== JSON.stringify(expectedTools)) throw new Error(`unexpected tool list: ${result.tools.join(", ")}`);
+    result.annotations = Object.fromEntries(tools.result.tools.map((t) => [t.name, t.annotations ?? null]));
     const withoutSchema = tools.result.tools.filter((t) => t.outputSchema?.type !== "object").map((t) => t.name);
     if (withoutSchema.length > 0) throw new Error(`tools without an object outputSchema (server older than 0.3.0 or not rebuilt): ${withoutSchema.join(", ")}`);
     result.output_schema = true;
-    for (const [name, argsOf, check] of calls) {
+    for (const [name, argsOf, check, options = {}] of calls) {
       const args = typeof argsOf === "function" ? argsOf() : argsOf; // may depend on an id learned in an earlier call
       const res = await request("tools/call", { name, arguments: args }, timeoutMs);
       if (res.error) throw new Error(`${name}: ${res.error.message}`);
       const text = res.result.content.find((b) => b.type === "text")?.text ?? "";
+      if (options.error !== undefined) {
+        // a call that must be refused: an error result with that code and nothing else
+        if (!res.result.isError) throw new Error(`${name}: expected the error ${options.error}, got a result`);
+        let refused;
+        try {
+          refused = JSON.parse(text);
+        } catch {
+          refused = null;
+        }
+        if (refused?.error !== options.error || res.result.structuredContent !== undefined) throw new Error(`${name}: expected the error ${options.error}, got ${text.slice(0, 300)}`);
+        result.steps.push({ tool: name, refused_with: options.error });
+        continue;
+      }
       if (res.result.isError) throw new Error(`${name}: ${text.slice(0, 300)}`);
       let parsed;
       try {
@@ -180,6 +230,13 @@ async function smoke({ pdfRoot, cacheDir, python, timeoutMs, calls }) {
       result.structured_content = true;
       result.steps.push({ tool: name, ...check(structured, res.result) });
     }
+    // every answer arrived: whatever is left on stdout was not a protocol message
+    await new Promise((r) => setTimeout(r, 150));
+    nonProtocol += buf.trim() ? 1 : 0;
+    if (nonProtocol > 0) throw new Error(`the server wrote ${nonProtocol} line(s) to stdout that are not protocol messages (stdout must carry MCP messages only)`);
+    result.stdout_protocol_only = true;
+    // what the server said about the optional settings (nothing, when they are all valid)
+    result.setting_warnings = stderr.split(/\r?\n/).filter((line) => line.includes("optional features:"));
     result.ok = true;
   } catch (error) {
     result.error = error.message;
@@ -320,6 +377,71 @@ async function main() {
   }
 
   const ready = report.checks.node?.ok && report.checks.build?.ok && report.checks.python?.ok;
+
+  if (opts.downloadDir !== undefined) {
+    const d = opts.downloadDir;
+    const cacheOk = report.checks.cache_dir?.ok === true ? report.checks.cache_dir.path : undefined;
+    if (!isAbsolute(d)) fail("download_dir", { path: d, fix: "Use an absolute path" });
+    else if (cacheOk !== undefined && (isInside(cacheOk, d) || isInside(d, cacheOk))) fail("download_dir", { path: d, fix: "The download folder and the cache folder must not contain each other" });
+    else {
+      const pdfOk = report.checks.pdf_root?.ok === true ? report.checks.pdf_root.path : undefined;
+      const insideLibrary = pdfOk !== undefined && isInside(pdfOk, d);
+      report.checks.download_dir = {
+        ok: true,
+        path: resolve(d),
+        exists: existsSync(d),
+        // said by the server itself for the folder it is given: inside the PDF folder a downloaded paper is indexed, elsewhere it is not
+        ...(insideLibrary ? { inside_pdf_root: true, effect: "downloaded papers become part of the library (indexed when saved)" } : { effect: "downloaded papers are saved outside the library: move a file into the PDF folder and call refresh_index to read it" }),
+      };
+    }
+  }
+
+  // ---- the optional public-discovery tools: which tools the server offers, without asking any public API
+  if (opts.withDiscovery) {
+    if (!ready) fail("discovery", { skipped: "fix the failed checks above first" });
+    else {
+      const work = mkdtempSync(join(tmpdir(), "x-lit-doctor-"));
+      try {
+        const downloadDir = report.checks.download_dir?.ok ? report.checks.download_dir.path : undefined;
+        const expected = [...EXPECTED_TOOLS, ...OPTIONAL_LOOKUP_TOOLS, ...(downloadDir ? [OPTIONAL_DOWNLOAD_TOOL] : [])].sort();
+        // the only calls have invalid arguments and are refused by the server itself: nothing leaves the machine
+        const calls = [
+          ["discover_public_papers", {}, null, { error: "invalid_arguments" }],
+          ["resolve_public_paper", { id: "not an id" }, null, { error: "invalid_arguments" }],
+          ...(downloadDir ? [[OPTIONAL_DOWNLOAD_TOOL, { id: "not an id" }, null, { error: "invalid_arguments" }]] : []),
+        ];
+        const r = await smoke({
+          pdfRoot: join(work, "pdfs"),
+          cacheDir: join(work, "cache"),
+          python: py.chosen.executable,
+          timeoutMs: opts.timeout * 1000,
+          env: { X_LIT_DISCOVERY: PROVIDERS, ...(downloadDir ? { X_LIT_OA_DOWNLOAD_DIR: downloadDir } : {}) },
+          expectedTools: expected,
+          calls,
+        });
+        const asDocumented = (name, kind) => JSON.stringify(r.annotations[name]) === JSON.stringify(OPTIONAL_ANNOTATIONS[kind]);
+        if (!r.ok) fail("discovery", r);
+        else if (r.setting_warnings.length > 0) fail("discovery", { error: "the server did not accept the settings", warnings: r.setting_warnings });
+        else if (!OPTIONAL_LOOKUP_TOOLS.every((name) => asDocumented(name, "lookup")) || (downloadDir !== undefined && !asDocumented(OPTIONAL_DOWNLOAD_TOOL, "download")))
+          fail("discovery", { error: "the annotations of the optional tools differ from the documented ones", annotations: r.annotations });
+        else
+          report.checks.discovery = {
+            ok: true,
+            server: r.server,
+            providers: PROVIDERS.split(","),
+            optional_tools: r.tools.filter((tool) => !EXPECTED_TOOLS.includes(tool)),
+            download_dir: downloadDir ?? null,
+            annotations: "as documented (lookups: read-only, open world; download: writes one file, open world)",
+            calls_refused_locally: r.steps.map((step) => `${step.tool} (${step.refused_with})`),
+            requests_to_public_apis: 0,
+            stdout_protocol_only: r.stdout_protocol_only,
+          };
+      } finally {
+        rmSync(work, { recursive: true, force: true });
+      }
+    }
+  }
+
   if (opts.selfTest) {
     if (!ready) fail("self_test", { skipped: "fix the failed checks above first" });
     else {
@@ -337,7 +459,7 @@ async function main() {
           r.steps.push(...r2.steps);
           if (!r2.ok) Object.assign(r, { ok: false, error: r2.error, stderr_tail: r2.stderr_tail });
         }
-        if (r.ok) report.checks.self_test = { ok: true, server: r.server, protocol_version: r.protocol_version, tools: r.tools, output_schema: r.output_schema, structured_content: r.structured_content, steps: r.steps };
+        if (r.ok) report.checks.self_test = { ok: true, server: r.server, protocol_version: r.protocol_version, tools: r.tools, output_schema: r.output_schema, structured_content: r.structured_content, stdout_protocol_only: r.stdout_protocol_only, setting_warnings: r.setting_warnings, steps: r.steps };
         else fail("self_test", r);
       } finally {
         rmSync(work, { recursive: true, force: true });
@@ -355,7 +477,7 @@ async function main() {
         timeoutMs: opts.timeout * 1000,
         calls: [["list_papers", { limit: 5 }, listCheck]],
       });
-      if (r.ok) report.checks.pdf_root_smoke = { ok: true, tools: r.tools, steps: r.steps };
+      if (r.ok) report.checks.pdf_root_smoke = { ok: true, tools: r.tools, stdout_protocol_only: r.stdout_protocol_only, setting_warnings: r.setting_warnings, steps: r.steps };
       else fail("pdf_root_smoke", r);
     }
   }
@@ -370,6 +492,9 @@ async function main() {
         ...(report.checks.pdf_root?.ok ? { X_LIT_PDF_ROOT: report.checks.pdf_root.path } : { X_LIT_PDF_ROOT: "<absolute path of your PDF folder>" }),
         X_LIT_PYTHON: py.chosen.executable,
         ...(report.checks.cache_dir?.ok ? { X_LIT_CACHE_DIR: report.checks.cache_dir.path } : {}),
+        // the optional public-discovery tools, only when they were asked for
+        ...(report.checks.discovery?.ok ? { X_LIT_DISCOVERY: PROVIDERS } : {}),
+        ...(report.checks.download_dir?.ok ? { X_LIT_OA_DOWNLOAD_DIR: report.checks.download_dir.path } : {}),
       },
     };
   }

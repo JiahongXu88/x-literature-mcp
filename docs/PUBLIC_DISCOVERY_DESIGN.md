@@ -1,11 +1,88 @@
-# Public discovery — design (not implemented)
+# Public discovery — design, and what was built
 
-**Status: design only.** Nothing in this document exists in the code. The server has no network code, no
-provider module and no discovery tool, and this document is not a promise to build one. It records the design so
-that an optional follow-up can start from it. It is not a gate for anything else.
+**Status (2026-11-28): implemented in 0.4.0, off by default.** Sections 1–7 below are the design written on
+2026-11-27, kept unchanged as a record of the plan. Where they differ from the code, the code and the
+[README](../README.md#public-paper-discovery-optional-network) win; section 0 lists the differences.
 
-Provider facts below were read from the providers' own documentation on 2026-11-27 and are marked **verified**.
-Anything else is marked **to verify** and must be checked against the live service before implementation.
+Provider facts in sections 1–7 were read from the providers' own documentation on 2026-11-27 and are marked
+**verified** there; **to verify** items were checked against the live services before and during implementation,
+and the results are in section 0.
+
+## 0. As built in 0.4.0
+
+**Tools.** Four lookup tools exist, and only when `X_LIT_DISCOVERY` is set (otherwise they are not registered):
+`discover_public_papers`, `count_public_papers`, `trace_public_citations` and `resolve_public_paper` (the design's
+`resolve_public_metadata`). A fifth tool, `download_oa_pdf`, exists only when `X_LIT_OA_DOWNLOAD_DIR` is also set.
+It was not in the design, which said the tools would never download; it downloads one PDF per explicit call from
+an address a source declares open, under the rules in the README ("Open-access download"). It never fetches an
+arXiv e-print source archive, and nothing is downloaded unless a call asks for it.
+
+**Names.** The parameter is `sources` (not `providers`); results are `results[]` with `sources[]` next to them
+(not `candidates[]` / `providers[]`), and the time stamp is `fetched_at`. Identifiers are top-level record fields
+(`doi`, `dois`, `arxiv_id`, `arxiv_version`, `openalex_id`), not an `ids` object. There is no `verification` field:
+the README states for every field that it is what a source declares.
+
+**Search parameters.** Instead of `kind` and `limit`: `match` (`phrase`, `words`, `boolean`), `search_in`
+(`default`, `title`, `fulltext`), `types`, `venue`, `oa_only`, `sort`, `limit_per_source` (1–25), `page`, and
+`with_abstract`. The reason for each source's status is in `sources[].status`, one value per source; the tool's own
+`status` summarises them and is `partial` when some sources failed.
+
+**Two tools the design did not have.** `count_public_papers` (per-year indexing counts, reported per source and
+never summed, with what the call cost OpenAlex) and `trace_public_citations` (references, and citing works where a
+source lists them; Crossref answers `not_covered` for citing works).
+
+**Joining.** Records are joined only by an identifier a source states: the same DOI, the same arXiv submission, or
+DOIs of one version family (`match_basis`: `doi`, `arxiv_id`, `doi_version`). A look-alike record stays separate and
+is listed as `possible_same_work`. `resolve_public_paper` with a `title` does a phrase search in titles and reports
+`match.title_exact`; it is a lookup, never an identification.
+
+**Enabling.** `X_LIT_DISCOVERY=openalex,crossref,arxiv` (any subset, or `all` / `1`); there is no
+`X_LIT_DISCOVERY_PROVIDERS`. A wrong value in any optional setting is ignored with a warning on stderr; it never
+stops the server. With the variable unset the server offers no discovery tool and makes no connection:
+`tests/optional.e2e.test.ts` runs the seven local tools under a guard that records every connection attempt and
+name resolution of the process (with positive controls that prove the guard sees a call when one is made), and
+`tests/network-surface.test.ts` checks that only the metadata gateway and the PDF downloader can reach a network
+module at all.
+
+**Requests.** 20 seconds per request by default (`X_LIT_DISCOVERY_TIMEOUT_S`, 1–120), not 10. One automatic retry,
+only for HTTP 500/502/503/504 and for 429 when the announced wait is at most 2.5 seconds. Minimum intervals:
+OpenAlex 200 ms, Crossref 1 s, arXiv 3.2 s; one request in flight per source.
+
+**Cache and pauses.** `<X_LIT_CACHE_DIR>/discovery/response/<two characters>/<key>.json` (or
+`X_LIT_DISCOVERY_CACHE`; `0` switches the cache off). Only HTTP 200 bodies are cached: list answers for 6 hours,
+single records for 24 hours, venue-name lookups for 7 days. An entry past its time is requested again; there is no
+stale-if-error. After a 429 the source pauses for the announced time (between 5 seconds and 15 minutes), kept in
+`discovery/cooldown/<source>.json` so that a new session respects it too.
+
+**OpenAlex without a key.** Section 3 says a key is required and the keyless budget is USD 0.01 per day. Observed on
+2026-11-28: OpenAlex answers without a key, with a budget of USD 0.10 per day per public IP address (a search costs
+0.001, other list calls 0.0001); a free key raises the budget tenfold. So all three sources work with no account,
+and `X_LIT_OPENALEX_KEY` is optional.
+
+**Found by the live services, fixed before release.** Five request defects that simulated answers had not caught:
+the Crossref list route rejects the `select` field list that was sent (HTTP 400); the Crossref single-work route
+takes no `select` (HTTP 400); every Crossref failure was treated as "not found"; OpenAlex sort orders need the
+`sort=` parameter (HTTP 400); OpenAlex reference lists need `referenced_works` to be requested (otherwise always 0).
+`tests/discovery-live-shape.test.ts` pins the request shapes the live services accept, with recorded answers, and
+runs in continuous integration. The live requests themselves (15 steps, small, by hand) are not part of the
+repository's test run.
+
+**Found by a real client, fixed before release.** In a headless Claude Code session a five-word topic was passed as
+written (`match` is `phrase` by default): OpenAlex and arXiv had nothing for that exact phrase and Crossref answered
+with three fuzzy matches — an agent could have taken that for "nothing exists". When a source answers `no_results`
+for a phrase, the answer now says what `phrase` asked for and names `"match": "words"` (the same for a count of 0);
+the `match` description of the tools says which mode is for a topic in the user's own words. Checked live afterwards:
+with `match: words` the same query returned 11 OpenAlex records, the first a 2024 survey of multi-object tracking,
+where `phrase` had returned none. The default stays `phrase`: it is the narrowest reading of what was typed, and
+with the note the wider search is one more call away.
+
+**Where the code is.** `src/discovery/providers/{openalex,crossref,arxiv}.ts` turn answers into records;
+`src/discovery/http.ts` is the only code that requests metadata and `src/discovery/download.ts` the only code that
+downloads; `src/optional.ts` registers the tools. None of them reads the PDF folder; only `src/discovery/ingest.ts`
+touches the library, to index a downloaded file when the download folder is inside `X_LIT_PDF_ROOT`.
+
+**Not built, on purpose.** Everything section 1 lists as out of scope stays out: no automatic downloads of search
+results, no uploading, no model, no crawling, no paywall or login bypass, no browser session, no CNKI.
 
 ## 1. What this is and is not
 

@@ -36,9 +36,38 @@ Dependency-free Node script (no build step needed for itself):
   `structuredContent`; a server that was not rebuilt after an upgrade fails here;
 - `--pdf-root DIR [--cache-dir DIR]`: same stdio check against the user's folder, calling `list_papers {limit: 5}`
   (this indexes the folder and fills the normal cache; PDFs are only read);
+- `--with-discovery [--download-dir DIR]` (0.4.0): the same stdio check with the optional public discovery
+  switched on for all three sources. It lists the optional tools and their annotations, calls the discovery tool
+  and the resolve tool (and, with a download folder, the download tool) with invalid arguments — which the server
+  refuses before it would send anything — and checks the download folder
+  (inside or outside the PDF folder; the folder is not created). `register.env` then names the optional variables.
+  A request to a public API is deliberately not part of it: whether a source answers is checked by using the tool;
 - prints the `command` / `args` / `env` values to register; `--json` for machine-readable output.
 
-It never edits MCP client configuration, never deletes caches, and makes no network requests.
+It never edits MCP client configuration, never deletes caches, and makes no network requests. It ignores the
+optional-feature variables of the shell it runs in, so its default output always describes the offline server.
+
+## Host evidence for 0.4.0 (fresh sessions, Windows, 2026-11-28)
+
+Both hosts were run against the 0.4.0 release-candidate build before it was released, with the server defined for
+that session only (no client configuration was changed): Claude Code with `--strict-mcp-config --mcp-config`, Codex
+with `-c mcp_servers.x-literature.…` overrides and `--ephemeral`. The paper folder was a scratch folder with one paper
+and the download folder was outside it, so nothing of a real library was involved.
+
+| Host | What was run | Result |
+|---|---|---|
+| Claude Code 2.1.322 | new headless session; `list_papers`, `discover_public_papers`, `count_public_papers`, `download_oa_pdf`, each once | server `connected` with 12 tools; all four calls returned the 0.4.0 result object (the model reports `structuredContent`); the download saved the PDF — SHA-256 equal to the earlier hand-run live test — and its `.source.json` into the scratch folder; 33 seconds |
+| Codex CLI 0.172.0 | new `codex exec` session, `X_LIT_CONTENT_MODE=meta`, server at `default_tools_approval_mode = "prompt"`, the seven local tools at `approve` per tool; `list_papers`, `discover_public_papers`, `resolve_public_paper` | `list_papers` completed. The two lookup tools were refused with `MCP tool call requires approval, but approval policy is never`: in a non-interactive run a tool left at `prompt` does not run, and nothing is cancelled silently. A second session with a one-off `-c 'mcp_servers.x-literature.tools.<tool>.approval_mode="approve"'` for those two tools completed all three calls |
+
+So per-tool `approve` entries work in interactive and non-interactive sessions, and a server-wide `approve` is not
+needed for the local tools. What was **not** run: an interactive Codex session answering a `prompt` (the question
+itself), and any other host.
+
+The server's `instructions` text follows one rule of the Codex documentation, which keeps the first 512 characters
+for deciding how to use a server: with discovery switched on, the second line says so, names the lookup tools and
+states what they send (`tests/optional.e2e.test.ts` asserts it). One more thing these runs showed: a five-word topic
+passed as written finds nothing on two of three sources, because `match` is `phrase` by default. The answer now
+carries a note that says what was asked for and names `"match": "words"`.
 
 ## Host evidence for 0.3.0 (fresh sessions against an existing registration, Windows)
 

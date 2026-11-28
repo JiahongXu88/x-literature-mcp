@@ -57,8 +57,8 @@ const PAPER_ID = z.string().regex(/^p[0-9a-f]{16}$/u, "paper_id is 'p' + 16 hex 
 const MAX_PAGES_PER_READ = 10;
 const DEFAULT_MAX_CHARS = 12_000;
 
-type ContentBlock = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
-type ToolResult = { content: ContentBlock[]; isError?: boolean; structuredContent?: Record<string, unknown> };
+export type ContentBlock = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
+export type ToolResult = { content: ContentBlock[]; isError?: boolean; structuredContent?: Record<string, unknown> };
 type Structured = Record<string, unknown>;
 
 function errorResult(error: unknown): ToolResult {
@@ -67,7 +67,7 @@ function errorResult(error: unknown): ToolResult {
   return { isError: true, content: [{ type: "text", text: JSON.stringify({ error: code, message, ...(error instanceof ToolError ? error.details : {}) }) }] };
 }
 
-async function run(fn: () => Promise<ToolResult>): Promise<ToolResult> {
+export async function run(fn: () => Promise<ToolResult>): Promise<ToolResult> {
   try {
     return await fn();
   } catch (error) {
@@ -79,7 +79,7 @@ async function run(fn: () => Promise<ToolResult>): Promise<ToolResult> {
 }
 
 /** Builds the two-channel result and decides how much the text channel carries. */
-class Encoder {
+export class Encoder {
   private supportsStructured: boolean | undefined;
 
   constructor(
